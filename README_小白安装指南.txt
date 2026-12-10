@@ -1,18 +1,16 @@
-========================================
-HNCS 胶片相机（安卓原生版）打包安装指南
-========================================
+==================================================
+HNCS 胶片相机 v2.0.0（开源专业色彩科学引擎版）
+==================================================
 
-你不需要懂任何代码，也不用装任何开发软件，用 GitHub 免费云端打包就能直接拿到 .apk 安装包：
+核心色彩架构（融合 darktable + RawTherapee / Adobe DNG 1.7 开源标准）：
+1. 12-bit RAW 底层显影 + 自动读取安卓 Post-RAW 曝光增益，解决手机 RAW 普遍偏暗问题。
+2. DNG 双光源色温插值 + Bradford 色适应，还原准色 ProPhoto RGB 宽色域底片。
+3. 5 套内置 36×12×8 ProPhoto-HSV 三维色度表（哈苏 HNCS / 徕卡经典 / 佳能人像 / 尼康风光 / 索尼 FL）。
+4. 完整移植 darktable Sigmoid 广义对数逻辑曲线 + CIE xy 原色旋转衰减矩阵，高光丝滑滚降。
+5. 点右上角「导入色彩」原生支持三大专业格式：
+   - .dcp （Adobe Lightroom / RawTherapee / DCamProf / GitHub 开源 HNCS.dcp 相机配置文件）
+   - .cube（达芬奇 / Lightroom 3D LUT）
+   - .png （RawTherapee 开源胶片模拟 HaldCLUT，如富士、柯达胶片包）
 
-1. 解压这个压缩包到一个文件夹。
-2. 登录 GitHub（https://github.com），右上角点 "+" -> "New repository"，随便起个英文名（比如 hncs-camera），选 Private（私密）或 Public，点 Create repository。
-3. 在新仓库页面点 "uploading an existing file"，把解压出来的【全部文件和文件夹】一次性拖进去上传（注意：如果用苹果电脑，请先按 Command+Shift+. 显示隐藏的 .github 文件夹，确保它也一起拖进去）。
-4. 页面下方点绿色的 "Commit changes" 提交。
-5. 点页面顶部的 "Actions" 标签页，等待约 2~3 分钟，看到绿色对勾后点进去。
-6. 往下滑到 "Artifacts"，点一下 "HncsCamera-APK" 即可下载压缩包，解压里面的 app-debug.apk 传到安卓手机安装即可！
-
-安装后功能说明：
-- 底部可实时切换 5 种风格：哈苏 HNCS、徕卡经典、佳能人像、尼康风光、索尼 FL。
-- 左上角显示 "12-bit RAW 显影" 表示当前镜头正在使用真 RAW 底层显影（绕过手机暴力锐化）。
-- 点右上角 "导入LUT" 可以直接从手机文件夹加载任意网上下载的 .cube 滤镜文件。
-- 拍好的照片自动保存在系统相册的 Pictures/HncsCamera 文件夹中。
+云端打包方法：
+把压缩包全部解压，拖进原来的 GitHub 仓库覆盖上传 -> 点 Commit changes -> 等 Actions 变绿后下载 app-debug.apk 安装。

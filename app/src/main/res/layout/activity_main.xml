@@ -11,6 +11,14 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Tap-to-focus reticle ring -->
+    <View
+        android:id="@+id/focusRing"
+        android:layout_width="68dp"
+        android:layout_height="68dp"
+        android:alpha="0"
+        android:background="@drawable/bg_focus_ring" />
+
     <!-- Subtle shutter flash overlay -->
     <View
         android:id="@+id/shutterFlash"
@@ -76,7 +84,7 @@
             android:paddingTop="6dp"
             android:paddingEnd="10dp"
             android:paddingBottom="6dp"
-            android:text="导入LUT"
+            android:text="导入色彩"
             android:textColor="@color/text_primary"
             android:textSize="12sp" />
 
@@ -179,7 +187,7 @@
                 android:paddingTop="8dp"
                 android:paddingEnd="12dp"
                 android:paddingBottom="8dp"
-                android:text="关闭LUT"
+                android:text="清除外部"
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp"
                 android:visibility="gone" />

@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,57 +22,24 @@ object PhotoStorage {
 
     private val timeFmt = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
 
-    fun saveJpegToGallery(
-        context: Context,
-        bitmap: Bitmap,
-        rotationDegrees: Int,
-        styleTag: String
-    ): String {
+    fun saveJpegToGallery(context: Context, bitmap: Bitmap, rotationDeg: Int, styleTag: String): String {
         val fileName = "HNCS_${styleTag}_${timeFmt.format(Date())}.jpg"
-        val tempFile = File(context.cacheDir, fileName)
-
-        FileOutputStream(tempFile).use { fos ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, fos)
-        }
-
-        val exifOrientation = when ((rotationDegrees % 360 + 360) % 360) {
-            90 -> ExifInterface.ORIENTATION_ROTATE_90
-            180 -> ExifInterface.ORIENTATION_ROTATE_180
-            270 -> ExifInterface.ORIENTATION_ROTATE_270
-            else -> ExifInterface.ORIENTATION_NORMAL
-        }
+        val tmp = File(context.cacheDir, fileName)
         try {
-            val exif = ExifInterface(tempFile.absolutePath)
-            exif.setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation.toString())
-            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "HNCS Film Camera ($styleTag)")
-            exif.saveAttributes()
-        } catch (_: Exception) {
-        }
-
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/HncsCamera")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+            FileOutputStream(tmp).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 96, it) }
+            runCatching {
+                ExifInterface(tmp.absolutePath).apply {
+                    setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation(rotationDeg).toString())
+                    setAttribute(ExifInterface.TAG_SOFTWARE, "HNCS Film Camera ($styleTag)")
+                    saveAttributes()
+                }
             }
+            writeToMediaStore(context, fileName, "image/jpeg") { out ->
+                tmp.inputStream().use { it.copyTo(out) }
+            }
+        } finally {
+            tmp.delete()
         }
-
-        val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw RuntimeException("无法写入系统相册")
-
-        resolver.openOutputStream(uri)?.use { out ->
-            tempFile.inputStream().use { inp -> inp.copyTo(out) }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-        }
-
-        tempFile.delete()
         return fileName
     }
 
@@ -80,39 +48,40 @@ object PhotoStorage {
         chars: CameraCharacteristics,
         result: TotalCaptureResult,
         rawImage: Image,
-        rotationDegrees: Int
+        rotationDeg: Int
     ) {
         val fileName = "HNCS_RAW_${timeFmt.format(Date())}.dng"
+        writeToMediaStore(context, fileName, "image/x-adobe-dng") { out ->
+            DngCreator(chars, result).use { creator ->
+                creator.setOrientation(exifOrientation(rotationDeg))
+                creator.writeImage(out, rawImage)
+            }
+        }
+    }
+
+    private fun writeToMediaStore(context: Context, name: String, mime: String, writer: (OutputStream) -> Unit) {
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/HncsCamera")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
-
         val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-
-        val exifOrientation = when ((rotationDegrees % 360 + 360) % 360) {
-            90 -> ExifInterface.ORIENTATION_ROTATE_90
-            180 -> ExifInterface.ORIENTATION_ROTATE_180
-            270 -> ExifInterface.ORIENTATION_ROTATE_270
-            else -> ExifInterface.ORIENTATION_NORMAL
-        }
-
-        resolver.openOutputStream(uri)?.use { out ->
-            DngCreator(chars, result).use { creator ->
-                creator.setOrientation(exifOrientation)
-                creator.writeImage(out, rawImage)
-            }
-        }
-
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("无法写入系统相册")
+        resolver.openOutputStream(uri)?.use(writer)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
         }
+    }
+
+    private fun exifOrientation(deg: Int): Int = when ((deg % 360 + 360) % 360) {
+        90 -> ExifInterface.ORIENTATION_ROTATE_90
+        180 -> ExifInterface.ORIENTATION_ROTATE_180
+        270 -> ExifInterface.ORIENTATION_ROTATE_270
+        else -> ExifInterface.ORIENTATION_NORMAL
     }
 }

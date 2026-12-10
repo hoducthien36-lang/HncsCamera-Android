@@ -1,48 +1,44 @@
 package com.hncscam.app.color
 
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import kotlin.math.abs
 
 data class RawShaderParams(
-    val blackLevel: FloatArray,      // 4-channel RGGB black levels
-    val whiteLevel: Float,           // White level (e.g. 1023 or 4095)
-    val cfaPattern: Int,             // 0:RGGB, 1:GRBG, 2:GBRG, 3:BGGR
-    val wbGains: FloatArray,         // vec3 (R, G, B white balance multipliers)
-    val camToLinearSrgb: FloatArray  // mat3 in column-major order for GLSL
+    val blackLevel: FloatArray,
+    val whiteLevel: Float,
+    val cfaPattern: Int,
+    val wbGains: FloatArray,
+    val exposureGain: Float,
+    val camToProPhotoColMajor: FloatArray
 )
 
 object SensorColorMath {
 
-    // CIE XYZ (D50) -> Linear sRGB (D65) with Bradford chromatic adaptation
-    private val XYZ_D50_TO_LINEAR_SRGB = floatArrayOf(
-         3.1338561f, -1.6168667f, -0.4906146f,
-        -0.9787684f,  1.9161415f,  0.0334540f,
-         0.0719453f, -0.2289914f,  1.4052427f
+    private val XYZ_D50_TO_PROPHOTO = floatArrayOf(
+         1.345956f, -0.255610f, -0.051112f,
+        -0.544597f,  1.508161f,  0.020535f,
+         0.000000f,  0.000000f,  1.211845f
     )
+    private val BRADFORD = floatArrayOf(
+         0.8951f,  0.2664f, -0.1614f,
+        -0.7502f,  1.7135f,  0.0367f,
+         0.0389f, -0.0685f,  1.0296f
+    )
+    private val BRADFORD_INV = invert3x3(BRADFORD)!!
+    private val D50_XYZ = floatArrayOf(0.96422f, 1.00000f, 0.82521f)
 
-    fun extractParams(
-        chars: CameraCharacteristics,
-        result: TotalCaptureResult
-    ): RawShaderParams {
-        val dynBlack = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
-        val black = if (dynBlack != null && dynBlack.size >= 4) {
-            floatArrayOf(dynBlack[0], dynBlack[1], dynBlack[2], dynBlack[3])
-        } else {
-            val pat = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-            if (pat != null) {
+    fun extractParams(chars: CameraCharacteristics, result: TotalCaptureResult): RawShaderParams {
+        val black = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.takeIf { it.size >= 4 }
+            ?: chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { pat ->
                 floatArrayOf(
-                    pat.getOffsetForIndex(0, 0).toFloat(),
-                    pat.getOffsetForIndex(1, 0).toFloat(),
-                    pat.getOffsetForIndex(0, 1).toFloat(),
-                    pat.getOffsetForIndex(1, 1).toFloat()
+                    pat.getOffsetForIndex(0, 0).toFloat(), pat.getOffsetForIndex(1, 0).toFloat(),
+                    pat.getOffsetForIndex(0, 1).toFloat(), pat.getOffsetForIndex(1, 1).toFloat()
                 )
-            } else {
-                floatArrayOf(64f, 64f, 64f, 64f)
-            }
-        }
+            } ?: floatArrayOf(64f, 64f, 64f, 64f)
 
         val white = (result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
             ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
@@ -51,113 +47,120 @@ object SensorColorMath {
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
 
         val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
-        val wbGains = if (neutral != null && neutral.size >= 3) {
-            val nr = neutral[0].toFloat().coerceAtLeast(1e-4f)
-            val ng = neutral[1].toFloat().coerceAtLeast(1e-4f)
-            val nb = neutral[2].toFloat().coerceAtLeast(1e-4f)
-            // Normalize G = 1.0 to preserve highlight headroom
-            floatArrayOf(ng / nr, 1.0f, ng / nb)
+        val neutralVec = if (neutral != null && neutral.size >= 3) {
+            floatArrayOf(
+                neutral[0].toFloat().coerceAtLeast(1e-4f),
+                neutral[1].toFloat().coerceAtLeast(1e-4f),
+                neutral[2].toFloat().coerceAtLeast(1e-4f)
+            )
         } else {
-            floatArrayOf(1.75f, 1.0f, 1.55f)
+            floatArrayOf(0.57f, 1.0f, 0.65f)
         }
+        val wbGains = floatArrayOf(neutralVec[1] / neutralVec[0], 1f, neutralVec[1] / neutralVec[2])
 
-        // Prefer ForwardMatrix2 (D65) -> ForwardMatrix1 -> inverted ColorTransform2/1
-        val fm = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
-            ?: chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
+        val boostPct = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+        val exposureGain = (boostPct / 100f).coerceIn(0.5f, 6.0f)
 
-        val camToXyzD50 = if (fm != null) {
-            toRowMajor3x3(fm)
-        } else {
-            val ct = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
-                ?: chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
-            if (ct != null) {
-                invert3x3(toRowMajor3x3(ct)) ?: identity3x3()
-            } else {
-                identity3x3()
+        val camToXyzD50 = computeCamToXyzD50(chars, neutralVec, wbGains)
+        val camToProPhoto = normalizeRows(mul3x3(XYZ_D50_TO_PROPHOTO, camToXyzD50))
+
+        return RawShaderParams(black, white, cfa, wbGains, exposureGain, transpose(camToProPhoto))
+    }
+
+    private fun computeCamToXyzD50(chars: CameraCharacteristics, neutral: FloatArray, wbGains: FloatArray): FloatArray {
+        val fm1 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)?.let(::toRowMajor)
+        val fm2 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)?.let(::toRowMajor)
+
+        if (fm1 != null && fm2 != null) {
+            val t1 = illuminantKelvin(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1))
+            val t2 = illuminantKelvin(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt())
+            val sceneCct = estimateCct(chars, neutral)
+            val m1 = 1e6f / t1; val m2 = 1e6f / t2; val ms = 1e6f / sceneCct
+            val w = if (abs(m2 - m1) > 1f) ((ms - m1) / (m2 - m1)).coerceIn(0f, 1f) else 1f
+            return FloatArray(9) { i -> fm1[i] * (1f - w) + fm2[i] * w }
+        }
+        if (fm2 != null) return fm2
+        if (fm1 != null) return fm1
+
+        val ct = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+            ?: chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
+        if (ct != null) {
+            val camRawToXyz = invert3x3(toRowMajor(ct))
+            if (camRawToXyz != null) {
+                val sceneWhiteXyz = mulVec3(camRawToXyz, neutral)
+                val ca = bradfordAdapt(sceneWhiteXyz, D50_XYZ)
+                val invWb = floatArrayOf(1f / wbGains[0], 0f, 0f, 0f, 1f / wbGains[1], 0f, 0f, 0f, 1f / wbGains[2])
+                return mul3x3(mul3x3(ca, camRawToXyz), invWb)
             }
         }
+        return IDENTITY
+    }
 
-        val camToSrgbRowMajor = mul3x3(XYZ_D50_TO_LINEAR_SRGB, camToXyzD50)
-        // Normalize row sums so neutral [1,1,1] stays neutral [1,1,1] even on quirky HALs
-        val normalizedRowMajor = normalizeRows(camToSrgbRowMajor)
-
-        return RawShaderParams(
-            blackLevel = black,
-            whiteLevel = white,
-            cfaPattern = cfa,
-            wbGains = wbGains,
-            camToLinearSrgb = transposeToColumnMajor(normalizedRowMajor)
+    private fun bradfordAdapt(srcWhiteXyz: FloatArray, dstWhiteXyz: FloatArray): FloatArray {
+        val srcCone = mulVec3(BRADFORD, srcWhiteXyz)
+        val dstCone = mulVec3(BRADFORD, dstWhiteXyz)
+        val diag = floatArrayOf(
+            if (abs(srcCone[0]) > 1e-5f) dstCone[0] / srcCone[0] else 1f, 0f, 0f,
+            0f, if (abs(srcCone[1]) > 1e-5f) dstCone[1] / srcCone[1] else 1f, 0f,
+            0f, 0f, if (abs(srcCone[2]) > 1e-5f) dstCone[2] / srcCone[2] else 1f
         )
+        return mul3x3(mul3x3(BRADFORD_INV, diag), BRADFORD)
     }
 
-    private fun toRowMajor3x3(t: ColorSpaceTransform): FloatArray {
-        val out = FloatArray(9)
-        for (row in 0..2) {
-            for (col in 0..2) {
-                out[row * 3 + col] = t.getElement(col, row).toFloat()
-            }
-        }
-        return out
+    private fun estimateCct(chars: CameraCharacteristics, neutral: FloatArray): Float {
+        val ct = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+            ?: chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
+            ?: return 5500f
+        val invCt = invert3x3(toRowMajor(ct)) ?: return 5500f
+        val xyz = mulVec3(invCt, neutral)
+        val sum = xyz[0] + xyz[1] + xyz[2]
+        if (sum <= 1e-5f) return 5500f
+        val x = xyz[0] / sum; val y = xyz[1] / sum
+        val denom = 0.1858f - y
+        if (abs(denom) < 1e-4f) return 5500f
+        val n = (x - 0.3320f) / denom
+        return (449f * n * n * n + 3525f * n * n + 6823.3f * n + 5520.33f).coerceIn(2200f, 9500f)
     }
 
-    private fun normalizeRows(m: FloatArray): FloatArray {
-        val out = FloatArray(9)
-        for (r in 0..2) {
-            val sum = m[r * 3] + m[r * 3 + 1] + m[r * 3 + 2]
-            val scale = if (abs(sum) > 1e-4f) 1.0f / sum else 1.0f
-            for (c in 0..2) {
-                out[r * 3 + c] = m[r * 3 + c] * scale
-            }
-        }
-        return out
+    private fun illuminantKelvin(code: Int?): Float = when (code) {
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN -> 2856f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FLUORESCENT -> 4200f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 -> 5003f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55 -> 5503f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65 -> 6504f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D75 -> 7504f
+        else -> 5500f
     }
 
-    private fun mul3x3(a: FloatArray, b: FloatArray): FloatArray {
-        val c = FloatArray(9)
-        for (r in 0..2) {
-            for (k in 0..2) {
-                var sum = 0f
-                for (i in 0..2) sum += a[r * 3 + i] * b[i * 3 + k]
-                c[r * 3 + k] = sum
-            }
-        }
-        return c
+    private val IDENTITY = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    private fun toRowMajor(t: ColorSpaceTransform) = FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
+    private fun normalizeRows(m: FloatArray) = FloatArray(9) { i ->
+        val r = (i / 3) * 3; val s = m[r] + m[r + 1] + m[r + 2]
+        if (abs(s) > 1e-4f) m[i] / s else m[i]
     }
-
+    private fun mul3x3(a: FloatArray, b: FloatArray) = FloatArray(9) { i ->
+        val r = (i / 3) * 3; val c = i % 3
+        a[r] * b[c] + a[r + 1] * b[c + 3] + a[r + 2] * b[c + 6]
+    }
+    private fun mulVec3(m: FloatArray, v: FloatArray) = floatArrayOf(
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2]
+    )
     private fun invert3x3(m: FloatArray): FloatArray? {
-        val a = m[0]; val b = m[1]; val c = m[2]
-        val d = m[3]; val e = m[4]; val f = m[5]
-        val g = m[6]; val h = m[7]; val i = m[8]
-
-        val c00 = e * i - f * h
-        val c01 = -(d * i - f * g)
-        val c02 = d * h - e * g
-        val det = a * c00 + b * c01 + c * c02
+        val c00 = m[4] * m[8] - m[5] * m[7]
+        val c01 = -(m[3] * m[8] - m[5] * m[6])
+        val c02 = m[3] * m[7] - m[4] * m[6]
+        val det = m[0] * c00 + m[1] * c01 + m[2] * c02
         if (abs(det) < 1e-6f) return null
-
-        val invDet = 1f / det
+        val inv = 1f / det
         return floatArrayOf(
-            c00 * invDet,
-            -(b * i - c * h) * invDet,
-            (b * f - c * e) * invDet,
-            c01 * invDet,
-            (a * i - c * g) * invDet,
-            -(a * f - c * d) * invDet,
-            c02 * invDet,
-            -(a * h - b * g) * invDet,
-            (a * e - b * d) * invDet
+            c00 * inv, -(m[1] * m[8] - m[2] * m[7]) * inv, (m[1] * m[5] - m[2] * m[4]) * inv,
+            c01 * inv,  (m[0] * m[8] - m[2] * m[6]) * inv, -(m[0] * m[5] - m[2] * m[3]) * inv,
+            c02 * inv, -(m[0] * m[7] - m[1] * m[6]) * inv, (m[0] * m[4] - m[1] * m[3]) * inv
         )
     }
-
-    private fun transposeToColumnMajor(m: FloatArray) = floatArrayOf(
-        m[0], m[3], m[6],
-        m[1], m[4], m[7],
-        m[2], m[5], m[8]
-    )
-
-    private fun identity3x3() = floatArrayOf(
-        1f, 0f, 0f,
-        0f, 1f, 0f,
-        0f, 0f, 1f
-    )
+    private fun transpose(m: FloatArray) = floatArrayOf(m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8])
 }
