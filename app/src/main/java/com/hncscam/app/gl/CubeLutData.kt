@@ -59,7 +59,7 @@ data class CubeLutData(
                     val line = rawLine.trim()
                     if (line.isEmpty() || line.startsWith("#")) return@forEachLine
                     if (line.startsWith("LUT_3D_SIZE")) {
-                        val tokens = line.split(Regex("\s+"))
+                        val tokens = line.split(Regex("""\s+"""))
                         if (tokens.size >= 2) {
                             lutSize = tokens[1].toInt()
                         }
@@ -70,7 +70,7 @@ data class CubeLutData(
                     }
                     val first = line[0]
                     if (first.isDigit() || first == '-' || first == '.') {
-                        val parts = line.split(Regex("\s+"))
+                        val parts = line.split(Regex("""\s+"""))
                         if (parts.size >= 3) {
                             floats.add(parts[0].toFloat().coerceIn(0f, 1f))
                             floats.add(parts[1].toFloat().coerceIn(0f, 1f))
