@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_black">#FF0A0A0C</color>
+    <color name="surface_dark">#CC16161A</color>
+    <color name="accent_hasselblad">#FFFF6A00</color>
+    <color name="text_primary">#FFF5F5F7</color>
+    <color name="text_secondary">#FFA0A0AA</color>
+    <color name="pill_inactive">#FF24242A</color>
+</resources>
