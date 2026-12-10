@@ -157,12 +157,12 @@ object ExternalProfileLoader {
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith("#")) return@forEachLine
                 if (line.startsWith("LUT_3D_SIZE")) {
-                    lutSize = line.split(Regex("\s+")).getOrNull(1)?.toIntOrNull() ?: 0
+                    lutSize = line.split(Regex("""\s+""")).getOrNull(1)?.toIntOrNull() ?: 0
                     return@forEachLine
                 }
                 val ch = line[0]
                 if (ch.isDigit() || ch == '-' || ch == '.') {
-                    val p = line.split(Regex("\s+"))
+                    val p = line.split(Regex("""\s+"""))
                     if (p.size >= 3) {
                         rgba.add(p[0].toFloat().coerceIn(0f, 1f))
                         rgba.add(p[1].toFloat().coerceIn(0f, 1f))
@@ -194,7 +194,7 @@ object ExternalProfileLoader {
         if (count <= 0) return null
         val pos = dataOffset(bb, 2, count, valOffField)
         if (pos < 0 || pos + count > bytes.size) return null
-        return String(bytes, pos, count, Charsets.UTF_8).trimEnd(' ').trim()
+        return String(bytes, pos, count, Charsets.UTF_8).trimEnd('\u0000').trim()
     }
 
     private fun readInts(bytes: ByteArray, bb: ByteBuffer, type: Int, count: Int, valOffField: Int): IntArray? {
