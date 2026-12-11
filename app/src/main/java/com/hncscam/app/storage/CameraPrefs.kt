@@ -54,8 +54,8 @@ class CameraPrefs(private val context: Context) {
                 val t = profile.lookTable
                 out.writeInt(t.hueDivs); out.writeInt(t.satDivs); out.writeInt(t.valDivs)
                 out.writeBoolean(t.srgbEncoded)
-                out.writeInt(t.rgbaFloatData.size)
-                for (f in t.rgbaFloatData) out.writeFloat(f)
+                out.writeInt(t.rgbaData.size)
+                for (f in t.rgbaData) out.writeFloat(f)
                 val curve = profile.toneCurve?.samples
                 out.writeInt(curve?.size ?: 0)
                 if (curve != null) for (f in curve) out.writeFloat(f)
