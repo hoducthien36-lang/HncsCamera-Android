@@ -95,10 +95,18 @@ fn solve_radial_ca_channels(r: &[f32], g: &[f32], b: &[f32], w: usize, h: usize)
 
                 let mut gp = [0.0f32; 5];
                 let mut cp = [0.0f32; 5];
+                // Keep the raw samples: the mean-subtracted copies below are used to build the
+                // normalized derivative template, but the residual must be measured on raw values.
+                // A pure radial shift shows up almost entirely as a window-mean difference, so
+                // subtracting the mean would cancel the first-order signal and leave only O(dk^2).
+                let mut gp_raw = [0.0f32; 5];
+                let mut cp_raw = [0.0f32; 5];
                 let (mut g_mean, mut c_mean) = (0.0f32, 0.0f32);
                 for (i, &t) in offsets.iter().enumerate() {
                     gp[i] = sample_bilinear(g, w, h, e.x + t * e.rx, e.y + t * e.ry);
                     cp[i] = sample_bilinear(ch, w, h, sx + t * e.rx, sy + t * e.ry);
+                    gp_raw[i] = gp[i];
+                    cp_raw[i] = cp[i];
                     g_mean += gp[i];
                     c_mean += cp[i];
                 }
@@ -114,6 +122,9 @@ fn solve_radial_ca_channels(r: &[f32], g: &[f32], b: &[f32], w: usize, h: usize)
                 }
                 let inv_g = 1.0 / ((g_var * 0.2).sqrt() + 1e-5);
                 let inv_c = 1.0 / ((c_var * 0.2).sqrt() + 1e-5);
+                // Scale factor back from normalized units to raw intensity units, so the
+                // Jacobian built from the normalized template matches the raw residual.
+                let c_scale_raw = (c_var * 0.2).sqrt() + 1e-5;
                 for i in 0..5 {
                     gp[i] *= inv_g;
                     cp[i] *= inv_c;
@@ -131,8 +142,8 @@ fn solve_radial_ca_channels(r: &[f32], g: &[f32], b: &[f32], w: usize, h: usize)
                 let mut dot_jr = 0.0f32;
                 let mut dot_jj = 0.0f32;
                 for i in 0..5 {
-                    let j = scale * dc[i];
-                    let res = gp[i] - cp[i];
+                    let j = scale * dc[i] * c_scale_raw;
+                    let res = gp_raw[i] - cp_raw[i];
                     res_sq += res * res;
                     dot_jr += j * res;
                     dot_jj += j * j;
