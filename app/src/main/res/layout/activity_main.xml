@@ -185,19 +185,25 @@
                 android:padding="6dp" />
         </ScrollView>
 
-        <LinearLayout
-            android:id="@+id/cameraPickerPopup"
+        <ScrollView
+            android:id="@+id/cameraPickerScroll"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_gravity="bottom|end"
-            android:layout_marginEnd="12dp"
-            android:layout_marginBottom="8dp"
+            android:layout_gravity="top|start"
+            android:layout_marginStart="12dp"
+            android:layout_marginTop="6dp"
             android:background="@drawable/bg_popup_panel"
             android:elevation="12dp"
-            android:minWidth="176dp"
-            android:orientation="vertical"
-            android:padding="6dp"
-            android:visibility="gone" />
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/cameraPickerPopup"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="190dp"
+                android:orientation="vertical"
+                android:padding="6dp" />
+        </ScrollView>
     </FrameLayout>
 
     <!-- 3. Collapsible Precision Per-Lens Sensor & Pro Manual Drawer -->

@@ -33,6 +33,4 @@ object PhotoSessionCache {
         return Pair(copy, latestStyleTag)
     }
 
-    @Synchronized
-    fun currentStyleTag(): String = latestStyleTag
 }

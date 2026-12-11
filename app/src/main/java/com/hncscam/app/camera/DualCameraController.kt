@@ -84,8 +84,8 @@ class DualCameraController(
     private val backgroundHandler: Handler,
     private val onCameraOpened: (CameraLensInfo, Size, Boolean, Boolean, Boolean, Boolean) -> Unit,
     private val onPreviewIlluminantChanged: (Float) -> Unit,
-    private val onLowLightBoostStateChanged: (Boolean) -> Unit,
-    private val onRawBurstReady: (List<RawFrameSnapshot>, Boolean, Boolean) -> Unit,
+    private val onHlg10Fallback: () -> Unit,
+    private val onRawBurstReady: (List<RawFrameSnapshot>, Boolean, Boolean, Boolean) -> Unit,
     private val onJpegFallbackReady: (ByteArray, CameraLensInfo) -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -119,6 +119,13 @@ class DualCameraController(
     private var expectedBurstCount = 0
     private var activeBurstId = 0
     private var activeBurstIsElectronicNd = false
+    private var activeBurstIsMfsr = false
+    @Volatile private var videoModeActive = false
+    @Volatile private var tapAfLockActive = false
+    @Volatile private var lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE
+    private var waitingAfLock = false
+    private var pendingAfCapture: (() -> Unit)? = null
+    private val tapAfReleaseRunnable = Runnable { if (tapAfLockActive) { tapAfLockActive = false; sendAfCancelAndResumePreview() } }
 
     @Volatile private var evCompValue = 0.0f
     @Volatile private var zoomRatio = 1.0f
@@ -139,8 +146,6 @@ class DualCameraController(
     @Volatile private var userTapAeRect: MeteringRectangle? = null
     @Volatile private var activeMinZoom = 1.0f
     @Volatile private var activeMaxZoom = 10.0f
-    @Volatile private var lowLightBoostEnabled = false
-    @Volatile private var lastLlbActive = false
     @Volatile private var lastAutoExposureNs = 0L
     @Volatile private var lastAutoIso = 0
     private var lastIlluminantReportMs = 0L
@@ -163,6 +168,7 @@ class DualCameraController(
         manualFocusEnabled = false
         userTapAfRect = null
         userTapAeRect = null
+        tapAfLockActive = false
         backgroundHandler.post {
             val allowRaw = hlg10VideoSurface == null && lens.supportsRaw
             val wantMaxRes = hlg10VideoSurface == null && enableFullRes && lens.hasDistinctFullResMode
@@ -181,6 +187,11 @@ class DualCameraController(
         val lens = activeLens ?: return
         val st = activeSurfaceTexture ?: return
         openLens(lens, st, desiredZslMode, desiredFullRes50Mp, hlg10Surface)
+    }
+
+    fun setVideoMode(video: Boolean, onUpdated: ((Boolean) -> Unit)? = null) {
+        videoModeActive = video
+        backgroundHandler.post { applyPreviewRequest(); onUpdated?.invoke(hardwarePreviewEisActive) }
     }
 
     fun setZslEnabled(enabled: Boolean) {
@@ -278,11 +289,19 @@ class DualCameraController(
         }
 
         if (!usingRawMode && !hlg10SessionActive) {
-            val chosenJpeg = if (allowMaxRes && lens.maxResJpegSize != null) {
+            val activeJpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+            val fallbackBinnedJpeg = activeJpegSizes
+                ?.filter { it.width <= 4608 && it.height <= 3500 }
+                ?.maxByOrNull { it.width.toLong() * it.height }
+                ?: activeJpegSizes?.maxByOrNull { it.width.toLong() * it.height }
+                ?: Size(1920, 1440)
+            val chosenJpeg = if (overrideOpenId != null || !usingPhysicalBinding && lens.physicalCameraId != null) {
+                fallbackBinnedJpeg
+            } else if (allowMaxRes && lens.maxResJpegSize != null) {
                 usingMaxRes50Mp = true
                 lens.maxResJpegSize
             } else {
-                lens.binnedJpegSize ?: Size(1920, 1440)
+                lens.binnedJpegSize ?: fallbackBinnedJpeg
             }
             captureImageReader = ImageReader.newInstance(chosenJpeg.width, chosenJpeg.height, ImageFormat.JPEG, 2).apply {
                 setOnImageAvailableListener({ r ->
@@ -337,7 +356,7 @@ class DualCameraController(
         val hi = parentRange?.upper ?: 10.0f
         val desired = when (lens.role) {
             LensRole.TELEPHOTO -> (lens.eq35mm / 24f).coerceIn(2.0f, hi)
-            LensRole.ULTRA_WIDE -> lo.coerceIn(0.5f, 0.8f)
+            LensRole.ULTRA_WIDE, LensRole.MACRO -> lo.coerceIn(0.5f, 0.8f)
             else -> lens.defaultZoom
         }
         zoomRatio = desired.coerceIn(lo, hi)
@@ -363,8 +382,9 @@ class DualCameraController(
                 if (token != openToken) return
                 when {
                     hlg10SessionActive -> {
+                        onHlg10Fallback()
                         onError("10-bit HLG10 配置失败，已切回常规模式")
-                        openLensInternal(lens, surfaceTexture, allowRaw = false, allowZsl = false, allowMaxRes = false, tryPhysicalBind = usingPhysicalBinding, hlg10Surface = null)
+                        openLensInternal(lens, surfaceTexture, allowRaw = false, allowZsl = false, allowMaxRes = false, tryPhysicalBind = usingPhysicalBinding, hlg10Surface = null, overrideOpenId = activeOpenId.takeIf { it != lens.openCameraId })
                     }
                     usingMaxRes50Mp && usingRawMode -> {
                         // Some HALs expose 50MP max-res only on JPEG (not RAW) -> seamlessly fallback to 50MP JPEG!
@@ -426,9 +446,17 @@ class DualCameraController(
                     tryMatchRaw(ts)
                 }
             }
-            if (Build.VERSION.SDK_INT >= 35) {
-                val active = (result.get(CaptureResult.CONTROL_LOW_LIGHT_BOOST_STATE) == CameraMetadata.CONTROL_LOW_LIGHT_BOOST_STATE_ACTIVE)
-                if (active != lastLlbActive) { lastLlbActive = active; onLowLightBoostStateChanged(active) }
+            result.get(CaptureResult.CONTROL_AF_STATE)?.let { st ->
+                lastAfState = st
+                if (waitingAfLock && (st == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
+                    st == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED)
+                ) {
+                    waitingAfLock = false
+                    val action = pendingAfCapture
+                    pendingAfCapture = null
+                    action?.invoke()
+                }
             }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0L) lastAutoExposureNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) lastAutoIso = it }
@@ -454,15 +482,11 @@ class DualCameraController(
     }
 
     fun updateManualFocus(enabled: Boolean, diopters: Float) {
-        if (enabled) { userTapAfRect = null; userTapAeRect = null }
+        if (enabled) { userTapAfRect = null; userTapAeRect = null; tapAfLockActive = false }
         manualFocusEnabled = enabled; manualFocusDiopters = diopters.coerceAtLeast(0f)
         backgroundHandler.post { applyPreviewRequest() }
     }
 
-    fun updateLowLightBoost(enabled: Boolean) {
-        lowLightBoostEnabled = enabled
-        backgroundHandler.post { applyPreviewRequest() }
-    }
 
     fun updateExposureEv(ev: Float) {
         evCompValue = ev
@@ -504,7 +528,7 @@ class DualCameraController(
 
             val flip270 = (lens.sensorOrientation == 270)
             val ux = if (flip270) 1f - normY else normY
-            val uy = if (lens.isFront) normX else if (flip270) normX else 1f - normX
+            val uy = if (lens.isFront) (if (flip270) 1f - normX else normX) else (if (flip270) normX else 1f - normX)
             val sx = (ux * sensorRect.width()).roundToInt().coerceIn(0, sensorRect.width() - 1)
             val sy = (uy * sensorRect.height()).roundToInt().coerceIn(0, sensorRect.height() - 1)
             val half = (minOf(sensorRect.width(), sensorRect.height()) * 0.08f).roundToInt().coerceAtLeast(16)
@@ -513,18 +537,29 @@ class DualCameraController(
             val left = (sx - half).coerceIn(0, (sensorRect.width() - rw).coerceAtLeast(0))
             val top = (sy - half).coerceIn(0, (sensorRect.height() - rh).coerceAtLeast(0))
             val rect = MeteringRectangle(left, top, rw, rh, MeteringRectangle.METERING_WEIGHT_MAX - 1)
-            if (maxAf > 0) userTapAfRect = rect
+            if (maxAf > 0) {
+                userTapAfRect = rect
+                tapAfLockActive = true
+            }
             if (maxAe > 0) userTapAeRect = rect
+            backgroundHandler.removeCallbacks(tapAfReleaseRunnable)
+            backgroundHandler.postDelayed(tapAfReleaseRunnable, 5500L)
             runCatching {
-                val trigger = buildBasePreviewRequest(device, surf, chars, lens).apply {
-                    if (maxAf > 0) {
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                // Cancel any prior AF lock, then lock cleanly with CONTROL_AF_MODE_AUTO on both repeating & trigger!
+                if (maxAf > 0) {
+                    val cancelReq = buildBasePreviewRequest(device, surf, chars, lens).apply {
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
                     }
+                    session.capture(cancelReq.build(), null, backgroundHandler)
                 }
-                session.capture(trigger.build(), null, backgroundHandler)
                 val repeating = buildBasePreviewRequest(device, surf, chars, lens)
                 session.setRepeatingRequest(repeating.build(), previewCallback, backgroundHandler)
+                if (maxAf > 0) {
+                    val trigger = buildBasePreviewRequest(device, surf, chars, lens).apply {
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    }
+                    session.capture(trigger.build(), previewCallback, backgroundHandler)
+                }
             }
         }
     }
@@ -547,10 +582,12 @@ class DualCameraController(
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDiopters.coerceIn(0f, lens.minFocusDiopters))
         } else {
-            builder.set(
-                CaptureRequest.CONTROL_AF_MODE,
-                if (isVideo) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-            )
+            val afMode = when {
+                isVideo -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                tapAfLockActive -> CaptureRequest.CONTROL_AF_MODE_AUTO
+                else -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
             val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
             val tapAf = userTapAfRect
@@ -633,9 +670,6 @@ class DualCameraController(
                     builder.set(CaptureRequest.CONTROL_AE_PRIORITY_MODE, CameraMetadata.CONTROL_AE_PRIORITY_MODE_OFF)
                 }
                 applyFlash(builder, lens, isStill)
-                if (!isStill && lowLightBoostEnabled && flashMode == FlashMode.OFF && lens.supportsLowLightBoost && Build.VERSION.SDK_INT >= 35) {
-                    builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY)
-                }
                 builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, computeEvSteps(chars))
             }
         }
@@ -679,7 +713,9 @@ class DualCameraController(
                 builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                 if (!isRawStill) hardwarePreviewEisActive = false
             }
-            stabilizationMode == StabilizationMode.OPTICAL || isRawStill || zslStreamActive -> {
+            stabilizationMode == StabilizationMode.OPTICAL || isRawStill || zslStreamActive || !videoModeActive -> {
+                // CRITICAL: In Photo mode, keep hardware OIS continuously ON during BOTH preview & capture!
+                // Toggling OIS OFF->ON at shutter instant physically jolts the voice-coil motor and blurs the shot!
                 builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                 if (hasOis) builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 if (!isRawStill) hardwarePreviewEisActive = false
@@ -766,16 +802,69 @@ class DualCameraController(
                     runCatching { snapshots.add(RawFrameSnapshot.copyFromImage(entry.image, entry.result, chars, lens.isFront, zoomRatio, false)) }
                     runCatching { entry.image.close() }
                 }
-                if (snapshots.isNotEmpty()) { onRawBurstReady(snapshots, true, false); return@post }
+                if (snapshots.isNotEmpty()) { onRawBurstReady(snapshots, true, false, false); return@post }
             }
 
-            try {
+            // If AF is currently mid-scan on an AF-capable lens, lock focus cleanly (max 380ms) before shooting!
+            val afCurrentlyFocused = (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                lastAfState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
+            val surf = previewSurface
+            if (!manualFocusEnabled && lens.supportsManualFocus && !afCurrentlyFocused && surf != null) {
+                val myToken = openToken
+                waitingAfLock = true
+                pendingAfCapture = {
+                    if (openToken == myToken) executeStillCapture(mode, jpegOrientation, unlockAfAfter = !tapAfLockActive)
+                }
+                runCatching {
+                    val afLock = buildBasePreviewRequest(device, surf, chars, lens).apply {
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    }
+                    session.capture(afLock.build(), previewCallback, backgroundHandler)
+                }
+                backgroundHandler.postDelayed({
+                    if (waitingAfLock && openToken == myToken) {
+                        waitingAfLock = false
+                        val act = pendingAfCapture
+                        pendingAfCapture = null
+                        act?.invoke()
+                    }
+                }, 380L)
+                return@post
+            }
+
+            executeStillCapture(mode, jpegOrientation)
+        }
+    }
+
+    private fun sendAfCancelAndResumePreview() {
+        val d = cameraDevice ?: return; val s = captureSession ?: return
+        val sf = previewSurface ?: return; val c = activeChars ?: return; val l = activeLens ?: return
+        runCatching {
+            val cancel = buildBasePreviewRequest(d, sf, c, l).apply {
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+            }
+            s.capture(cancel.build(), null, backgroundHandler)
+            s.setRepeatingRequest(buildBasePreviewRequest(d, sf, c, l).build(), previewCallback, backgroundHandler)
+        }
+    }
+
+    private fun executeStillCapture(mode: RawCaptureMode, jpegOrientation: Int, unlockAfAfter: Boolean = false) {
+        val device = cameraDevice; val session = captureSession
+        val readerSurf = captureImageReader?.surface
+        val chars = activeChars; val lens = activeLens
+        if (device == null || session == null || readerSurf == null || chars == null || lens == null) {
+            onError("相机尚未就绪，请稍后再试")
+            return
+        }
+        try {
                 // Full 50MP mode always captures 1 ultra-high-res frame to unleash 100% sensor safely!
                 val isElectronicNd = !usingMaxRes50Mp && (mode == RawCaptureMode.ELECTRONIC_ND)
+                val isMfsrMode = !usingMaxRes50Mp && (mode == RawCaptureMode.MFSR_SUPER_RES)
                 val targetFrames = when {
                     usingMaxRes50Mp -> 1
                     isElectronicNd -> 12
                     mode == RawCaptureMode.HDR_BURST6 -> 6
+                    isMfsrMode -> 4
                     mode == RawCaptureMode.ZSL_INSTANT -> 4
                     else -> 1
                 }
@@ -788,6 +877,7 @@ class DualCameraController(
                     pendingImages.clear(); pendingResults.clear()
                     expectedBurstCount = count
                     activeBurstIsElectronicNd = isElectronicNd
+                    activeBurstIsMfsr = isMfsrMode
                     val myBurstId = ++activeBurstId
                     backgroundHandler.postDelayed({
                         if (activeBurstId == myBurstId && expectedBurstCount > 0) {
@@ -834,6 +924,12 @@ class DualCameraController(
                             clearOnDemandBurst(); onError("拍摄失败，请重试")
                         }
                     }
+                    override fun onCaptureSequenceCompleted(s: CameraCaptureSession, sequenceId: Int, frameNumber: Long) {
+                        if (unlockAfAfter) sendAfCancelAndResumePreview()
+                    }
+                    override fun onCaptureSequenceAborted(s: CameraCaptureSession, sequenceId: Int) {
+                        if (unlockAfAfter) sendAfCancelAndResumePreview()
+                    }
                 }
 
                 if (count > 1) {
@@ -870,9 +966,9 @@ class DualCameraController(
                     session.capture(builtReq, cb, backgroundHandler)
                 }
             } catch (e: Exception) {
+                if (unlockAfAfter) sendAfCancelAndResumePreview()
                 clearOnDemandBurst(); onError("触发快门失败: ${e.message}")
             }
-        }
     }
 
     private fun evictStalePendingRaw() {
@@ -913,7 +1009,8 @@ class DualCameraController(
         val frames = burstCollected.toList()
         burstCollected.clear(); expectedBurstCount = 0
         val isNd = activeBurstIsElectronicNd; activeBurstIsElectronicNd = false
-        if (frames.isNotEmpty()) onRawBurstReady(frames, false, isNd)
+        val isMfsr = activeBurstIsMfsr; activeBurstIsMfsr = false
+        if (frames.isNotEmpty()) onRawBurstReady(frames, false, isNd, isMfsr)
     }
 
     private fun clearOnDemandBurst() { expectedBurstCount = 0; burstCollected.clear() }
@@ -929,6 +1026,8 @@ class DualCameraController(
 
     private fun closeInternal() {
         openToken++; activeBurstId++; zslStreamActive = false; hlg10SessionActive = false; usingMaxRes50Mp = false
+        waitingAfLock = false; pendingAfCapture = null; tapAfLockActive = false
+        backgroundHandler.removeCallbacks(tapAfReleaseRunnable)
         clearAllRawQueues()
         runCatching { captureSession?.close() }
         runCatching { cameraDevice?.close() }

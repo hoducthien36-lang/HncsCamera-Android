@@ -66,7 +66,7 @@ pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeEngi
     _env: JNIEnv,
     _cls: JClass,
 ) -> jint {
-    1310
+    1600
 }
 
 #[no_mangle]
@@ -85,19 +85,6 @@ pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeSolv
     }
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeEvalPchip<'local>(
-    mut env: JNIEnv<'local>, _cls: JClass<'local>,
-    xs_arr: JFloatArray<'local>, ys_arr: JFloatArray<'local>, num_samples: jint,
-) -> jfloatArray {
-    let (Ok(nx), Ok(ny)) = (env.get_array_length(&xs_arr), env.get_array_length(&ys_arr)) else { return std::ptr::null_mut(); };
-    let n = nx.min(ny).max(0) as usize;
-    let (Some(xs), Some(ys)) = (read_f32_vec(&env, &xs_arr, n), read_f32_vec(&env, &ys_arr, n)) else { return std::ptr::null_mut(); };
-    match catch_unwind(|| color_math::eval_pchip_curve(&xs, &ys, num_samples.max(2) as usize)) {
-        Ok(out) => return_f32_array(&mut env, &out),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
 
 #[no_mangle]
 pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeAlignRawFrame<'local>(
@@ -245,22 +232,22 @@ pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeMfsr
     frame_bufs: JObjectArray<'local>, ratios_arr: JFloatArray<'local>,
     raw_w: jint, raw_h: jint, cfa_pattern: jint, black_arr: JFloatArray<'local>, white_level: jfloat,
     wb_arr: JFloatArray<'local>, noise_s: jfloat, noise_o: jfloat,
-    zoom: jfloat, out_w: jint, out_h: jint, out_rgba_f32_buf: JByteBuffer<'local>,
+    zoom: jfloat, out_w: jint, out_h: jint, out_rgba_f16_buf: JByteBuffer<'local>,
 ) -> jboolean {
     if raw_w <= 0 || raw_h <= 0 || out_w <= 0 || out_h <= 0 { return JNI_FALSE; }
-    let (Some(f_ptrs), Some((op, oc))) = (direct_buf_array(&mut env, &frame_bufs), direct_buf_raw(&env, &out_rgba_f32_buf)) else { return JNI_FALSE; };
-    if f_ptrs.len() < 2 || oc < (out_w as usize) * (out_h as usize) * 16 { return JNI_FALSE; }
+    let (Some(f_ptrs), Some((op, oc))) = (direct_buf_array(&mut env, &frame_bufs), direct_buf_raw(&env, &out_rgba_f16_buf)) else { return JNI_FALSE; };
+    if f_ptrs.len() < 2 || oc < (out_w as usize) * (out_h as usize) * 8 { return JNI_FALSE; }
     let (Some(ratios), Some(blk_v), Some(wb_v)) = (
         read_f32_vec(&env, &ratios_arr, f_ptrs.len()), read_f32_vec(&env, &black_arr, 4), read_f32_vec(&env, &wb_arr, 3),
     ) else { return JNI_FALSE; };
 
     let ok = catch_unwind(AssertUnwindSafe(|| unsafe {
         let f_slices: Vec<&[u8]> = f_ptrs.iter().map(|&(p, c)| std::slice::from_raw_parts(p, c)).collect();
-        mfsr_splat::mfsr_bayer_splat_zoom(
+        mfsr_splat::mfsr_bayer_splat_f16(
             &f_slices, &ratios, raw_w as usize, raw_h as usize, cfa_pattern,
             [blk_v[0], blk_v[1], blk_v[2], blk_v[3]], white_level, [wb_v[0], wb_v[1], wb_v[2]],
             noise_s, noise_o, zoom, out_w as usize, out_h as usize,
-            std::slice::from_raw_parts_mut(op as *mut f32, oc / 4),
+            std::slice::from_raw_parts_mut(op as *mut u16, oc / 2),
         )
     })).unwrap_or(false);
     if ok { JNI_TRUE } else { JNI_FALSE }

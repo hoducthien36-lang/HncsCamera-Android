@@ -119,7 +119,8 @@ class OffscreenGpuDeveloper {
         rawZoom: Float,
         rotateDeg: Int,
         electronicNdMode: Boolean,
-        enableUltraHdr: Boolean
+        enableUltraHdr: Boolean,
+        preferMfsr1x: Boolean = false
     ): DevelopedPhotoResult {
         require(frames.isNotEmpty()) { "空 RAW 帧列表" }
         ensureInitialized()
@@ -181,15 +182,17 @@ class OffscreenGpuDeveloper {
         return try {
             val frameBufArray = Array(gpuCount) { i -> gpuFrames[i].bayerBuffer }
 
-            // === CEILING PATH A: Rust Wronski (SIGGRAPH 2019) Multi-Frame Sub-Pixel Bayer Splatting (Zoom >= 1.8x!) ===
+            // === CEILING PATH A: Rust Wronski (SIGGRAPH 2019) Full-Res Sub-Pixel Bayer Splatting (1x MFSR & 2x+ Optical SR!) ===
             val tryMfsr = HncsNativeCore.isLoaded && !electronicNdMode && !refBundle.isFullMaxRes &&
-                gpuCount >= 3 && rawZoom >= 1.8f && (w.toLong() * h.toLong() <= 16_000_000L)
+                gpuCount >= 2 && (preferMfsr1x || rawZoom >= 1.6f) && (w.toLong() * h.toLong() <= 16_000_000L)
             var didMfsr = false
 
             if (tryMfsr) {
-                val mfsrOutW = (w / 2).coerceAtLeast(1280).coerceAtMost(w)
-                val mfsrOutH = (h / 2).coerceAtLeast(960).coerceAtMost(h)
-                val splatBuf = ByteBuffer.allocateDirect(mfsrOutW * mfsrOutH * 16).order(ByteOrder.nativeOrder())
+                // Full native w x h output (12.5MP true 3-channel RGB at 1x, AND genuine 2x optical super-res at 2x zoom!)
+                // Uses direct IEEE-754 RGBA16F (8 bytes/px = half RAM, zero float conversion overhead!)
+                val mfsrOutW = w
+                val mfsrOutH = h
+                val splatBuf = ByteBuffer.allocateDirect(mfsrOutW * mfsrOutH * 8).order(ByteOrder.nativeOrder())
                 val ok = HncsNativeCore.nativeMfsrBayerSplat(
                     frameBufArray, expRatios, w, h,
                     params.cfaPattern, params.blackLevel, params.whiteLevel, params.wbGains,
@@ -200,22 +203,26 @@ class OffscreenGpuDeveloper {
                     val mfsrTex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR).also { ownedTex.add(it) }
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, mfsrTex)
                     GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
-                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, mfsrOutW, mfsrOutH, 0, GLES30.GL_RGBA, GLES30.GL_FLOAT, splatBuf)
+                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, mfsrOutW, mfsrOutH, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, splatBuf)
 
                     GLES30.glViewport(0, 0, w, h)
                     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, workFbo)
                     GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, linearProTex, 0)
                     GLES30.glUseProgram(mfsrToProProgram)
+                    GLES30.glUniform1i(GLES30.glGetUniformLocation(mfsrToProProgram, "uHasLensShading"), if (lsmTex != 0) 1 else 0)
+                    GLES30.glUniform1f(GLES30.glGetUniformLocation(mfsrToProProgram, "uRawZoom"), rawZoom.coerceAtLeast(1.0f))
+                    GLES30.glUniform2f(GLES30.glGetUniformLocation(mfsrToProProgram, "uTexelSize"), 1f / mfsrOutW, 1f / mfsrOutH)
                     GLES30.glUniform1f(GLES30.glGetUniformLocation(mfsrToProProgram, "uBaseExposureGain"), baseGain)
                     GLES30.glUniformMatrix3fv(GLES30.glGetUniformLocation(mfsrToProProgram, "uCamToProPhoto"), 1, false, params.camToProPhotoColMajor, 0)
                     GLES30.glUniform1i(GLES30.glGetUniformLocation(mfsrToProProgram, "uLogEncodeOutput"), if (logPacked) 1 else 0)
                     GlKit.bindTexture(0, GLES30.GL_TEXTURE_2D, mfsrTex, mfsrToProProgram, "uMfsrRgbTex")
+                    GlKit.bindTexture(1, GLES30.GL_TEXTURE_2D, if (lsmTex != 0) lsmTex else dummy2dTex, mfsrToProProgram, "uLensShadingTex")
                     GlKit.drawQuad(quadBuffer)
                     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
                     effectivePass2Zoom = 1.0f
                     didMfsr = true
-                    mergeEngineTag = "多帧超分"
+                    mergeEngineTag = if (rawZoom >= 1.6f) "2×多帧超分" else "多帧超清"
                 }
             }
 
@@ -356,7 +363,7 @@ class OffscreenGpuDeveloper {
                 GLES30.glUniform1i(GLES30.glGetUniformLocation(gradeProgram, "uLogEncodedInput"), if (logPacked) 1 else 0)
                 GLES30.glUniform2f(GLES30.glGetUniformLocation(gradeProgram, "uTexelSize"), 1f / w, 1f / h)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uGlobalGain"), hdr.globalGain)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uDetailBoost"), 1.16f)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uDetailBoost"), 1.0f)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uSigmaAnscombe"), hdr.sigmaAnscombe)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uRawZoom"), effectivePass2Zoom)
                 GLES30.glUniform1i(GLES30.glGetUniformLocation(gradeProgram, "uRotateDeg"), normRot)

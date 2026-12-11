@@ -195,6 +195,7 @@ object GlKit {
         GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uEffects"), s.vignette, s.grain)
         GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uShadowTint"), 1, s.shadowTintRgb, 0)
         GLES30.glUniform3fv(GLES30.glGetUniformLocation(program, "uHighlightTint"), 1, s.highlightTintRgb, 0)
+        GLES30.glUniform3f(GLES30.glGetUniformLocation(program, "uColorDrive"), s.vibrance, s.saturation, s.exposureGainMul)
     }
 
     fun deleteTextures(vararg ids: Int) {

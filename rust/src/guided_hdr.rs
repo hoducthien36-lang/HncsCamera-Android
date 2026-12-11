@@ -118,7 +118,11 @@ pub fn compute_guided_hdr(
             let t = ((base_log[i] - b05) / shadow_span).clamp(0.0, 1.0);
             let smooth_t = t * t * (3.0 - 2.0 * t);
             // Fade shadow lift gently toward deep blacks so black microphones/shadows stay rich & deep!
-            let eff_deficit = mid_deficit * (0.60 + 0.40 * smooth_t);
+            let eff_deficit = if mid_deficit > 0.0 {
+                mid_deficit * (0.60 + 0.40 * smooth_t)
+            } else {
+                mid_deficit
+            };
             (b50 + eff_deficit) + rel * shadow_comp
         };
 

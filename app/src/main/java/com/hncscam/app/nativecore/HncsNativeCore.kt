@@ -9,7 +9,7 @@ object HncsNativeCore {
 
     val isLoaded: Boolean = runCatching {
         System.loadLibrary("hncs_core")
-        nativeEngineVersion() >= 1310
+        nativeEngineVersion() >= 1600
     }.getOrDefault(false)
 
     @JvmStatic external fun nativeEngineVersion(): Int
@@ -21,8 +21,6 @@ object HncsNativeCore {
         rotR: Double, rotG: Double, rotB: Double,
         purityRecovery: Double
     ): FloatArray?
-
-    @JvmStatic external fun nativeEvalPchip(xs: FloatArray, ys: FloatArray, numSamples: Int): FloatArray?
 
     @JvmStatic external fun nativeAlignRawFrame(
         refBayer: ByteBuffer,
@@ -91,7 +89,7 @@ object HncsNativeCore {
         zoom: Float,
         outW: Int,
         outH: Int,
-        outRgbaFloatBuf: ByteBuffer
+        outRgbaHalfBuf: ByteBuffer
     ): Boolean
 
     @JvmStatic external fun nativeParseDcpProfile(

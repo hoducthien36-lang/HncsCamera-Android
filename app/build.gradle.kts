@@ -13,8 +13,8 @@ android {
         applicationId = "com.hncscam.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 24
-        versionName = "13.1.0-rust"
+        versionCode = 29
+        versionName = "16.0.0-rust"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

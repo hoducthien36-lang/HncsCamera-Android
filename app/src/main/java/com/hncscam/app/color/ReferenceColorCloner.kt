@@ -17,7 +17,7 @@ object ReferenceColorCloner {
 
     fun cloneFromStream(name: String, inputStream: InputStream): ImportedColorAsset.DcpProfile {
         require(HncsNativeCore.isLoaded) { "Rust 原生色彩引擎未加载" }
-        val bytes = inputStream.readBytes()
+        val bytes = inputStream.use { it.readBytes() }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         require(bounds.outWidth > 0 && bounds.outHeight > 0) { "无法识别所选参考图片" }

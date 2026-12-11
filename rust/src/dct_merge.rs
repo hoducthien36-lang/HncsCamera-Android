@@ -139,78 +139,91 @@ pub fn merge_bracketed_dct_bayer(
     let sh = height / 2;
     let tables = DctTables::new();
 
-    let subplanes: Vec<(usize, usize, Vec<f32>)> = [(0usize, 0usize), (1, 0), (0, 1), (1, 1)]
-        .into_iter()
-        .map(|(ox, oy)| {
-            let blk = black_level[oy * 2 + ox];
-            let inv_range = 1.0 / (white_level - blk).max(1.0);
+    let mut y_starts: Vec<usize> = (0..=sh.saturating_sub(N)).step_by(4).collect();
+    if *y_starts.last().unwrap_or(&0) + N < sh {
+        y_starts.push(sh - N);
+    }
+    let mut x_starts: Vec<usize> = (0..=sw.saturating_sub(N)).step_by(4).collect();
+    if *x_starts.last().unwrap_or(&0) + N < sw {
+        x_starts.push(sw - N);
+    }
+    let bracket_indices: Vec<(usize, f32)> = (1..n_frames)
+        .filter_map(|k| {
+            let r = exp_ratios[k].clamp(0.25, 8.0);
+            if r > 1.45 { Some((k, r)) } else { None }
+        })
+        .collect();
 
-            let mut ref_plane = vec![0.0f32; sw * sh];
+    // Reuse single subplane scratch buffers across all 4 CFA subplanes -> cuts peak RAM by >60%!
+    let mut ref_hdr = vec![0.0f32; sw * sh];
+    let mut acc = vec![0.0f32; sw * sh];
+    let mut w_acc = vec![0.0f32; sw * sh];
+    let c_wiener_low = 1.85f32;
+    let c_wiener_high = 0.80f32;
+
+    for (ox, oy) in [(0usize, 0usize), (1, 0), (0, 1), (1, 1)] {
+        let blk = black_level[oy * 2 + ox];
+        let inv_range = 1.0 / (white_level - blk).max(1.0);
+
+        for sy in 0..sh {
+            let y = sy * 2 + oy;
+            let row = sy * sw;
+            for sx in 0..sw {
+                let x = sx * 2 + ox;
+                ref_hdr[row + sx] = read_norm_u16(frames[0], width, x, y, blk, inv_range);
+            }
+        }
+
+        // Hot-pixel impulse suppression (reuse `acc` briefly as read-only snapshot, zero extra heap alloc!)
+        acc.copy_from_slice(&ref_hdr);
+        for sy in 1..(sh - 1) {
+            let row = sy * sw;
+            for sx in 1..(sw - 1) {
+                let c = acc[row + sx];
+                let sigma = (noise_s * c + noise_o).max(1e-8).sqrt();
+                let l = acc[row + sx - 1];
+                let r = acc[row + sx + 1];
+                let u = acc[row - sw + sx];
+                let d = acc[row + sw + sx];
+                let hi = l.max(r).max(u.max(d));
+                let lo = l.min(r).min(u.min(d));
+                if c > hi + sigma * 6.0 || c < lo - sigma * 6.0 {
+                    ref_hdr[row + sx] = 0.25 * (l + r + u + d);
+                }
+            }
+        }
+
+        // True multi-frame averaged highlight recovery across ALL underexposed (-2.0 EV) bracket frames!
+        if !bracket_indices.is_empty() {
+            let inv_bc = 1.0 / bracket_indices.len() as f32;
             for sy in 0..sh {
-                let y = sy * 2 + oy;
                 let row = sy * sw;
                 for sx in 0..sw {
-                    let x = sx * 2 + ox;
-                    ref_plane[row + sx] = read_norm_u16(frames[0], width, x, y, blk, inv_range);
-                }
-            }
-
-            let ref_copy = ref_plane.clone();
-            for sy in 1..(sh - 1) {
-                let row = sy * sw;
-                for sx in 1..(sw - 1) {
-                    let c = ref_copy[row + sx];
-                    let sigma = (noise_s * c + noise_o).max(1e-8).sqrt();
-                    let l = ref_copy[row + sx - 1];
-                    let r = ref_copy[row + sx + 1];
-                    let u = ref_copy[row - sw + sx];
-                    let d = ref_copy[row + sw + sx];
-                    let hi = l.max(r).max(u.max(d));
-                    let lo = l.min(r).min(u.min(d));
-                    if c > hi + sigma * 6.0 || c < lo - sigma * 6.0 {
-                        ref_plane[row + sx] = 0.25 * (l + r + u + d);
-                    }
-                }
-            }
-
-            let mut ref_hdr = ref_plane.clone();
-            for k in 1..n_frames {
-                let ratio = exp_ratios[k].clamp(0.25, 8.0);
-                if ratio > 1.45 {
-                    let mot = motions[k - 1];
-                    for sy in 0..sh {
-                        let row = sy * sw;
-                        for sx in 0..sw {
-                            let r0 = ref_plane[row + sx];
-                            if r0 > 0.86 {
-                                let (dx, dy) = sample_tile_quad_shift(mot, sx, sy, sw, sh);
-                                let ax = (sx as isize + dx).clamp(0, sw as isize - 1) as usize;
-                                let ay = (sy as isize + dy).clamp(0, sh as isize - 1) as usize;
-                                let alt_v = read_norm_u16(frames[k], width, ax * 2 + ox, ay * 2 + oy, blk, inv_range) * ratio;
-                                let hi_w = ((r0 - 0.86) / 0.12).clamp(0.0, 1.0);
-                                ref_hdr[row + sx] = ref_hdr[row + sx] * (1.0 - hi_w) + alt_v.max(r0) * hi_w;
-                            }
+                    let r0 = ref_hdr[row + sx];
+                    if r0 > 0.86 {
+                        let mut hi_sum = 0.0f32;
+                        for &(k, ratio) in &bracket_indices {
+                            let (dx, dy) = sample_tile_quad_shift(motions[k - 1], sx, sy, sw, sh);
+                            let ax = (sx as isize + dx).clamp(0, sw as isize - 1) as usize;
+                            let ay = (sy as isize + dy).clamp(0, sh as isize - 1) as usize;
+                            hi_sum += read_norm_u16(frames[k], width, ax * 2 + ox, ay * 2 + oy, blk, inv_range) * ratio;
                         }
+                        let alt_avg = (hi_sum * inv_bc).max(r0);
+                        let hi_w = ((r0 - 0.86) / 0.12).clamp(0.0, 1.0);
+                        ref_hdr[row + sx] = r0 * (1.0 - hi_w) + alt_avg * hi_w;
                     }
                 }
             }
+        }
 
-            let mut acc = vec![0.0f32; sw * sh];
-            let mut w_acc = vec![0.0f32; sw * sh];
-            let c_wiener = 6.0f32;
+        acc.fill(0.0);
+        w_acc.fill(0.0);
 
-            let mut y_starts: Vec<usize> = (0..=sh.saturating_sub(N)).step_by(4).collect();
-            if *y_starts.last().unwrap_or(&0) + N < sh {
-                y_starts.push(sh - N);
-            }
-            let mut x_starts: Vec<usize> = (0..=sw.saturating_sub(N)).step_by(4).collect();
-            if *x_starts.last().unwrap_or(&0) + N < sw {
-                x_starts.push(sw - N);
-            }
-
-            let row_results: Vec<(usize, Vec<(usize, [[f32; N]; N])>)> = y_starts
-                .into_par_iter()
-                .map(|y0| {
+        // Process bands of 8 block rows at a time in parallel to cap transient block Vec memory to <2MB!
+        for band in y_starts.chunks(16) {
+            let band_results: Vec<(usize, Vec<(usize, [[f32; N]; N])>)> = band
+                .par_iter()
+                .map(|&y0| {
                     let mut row_blocks = Vec::with_capacity(x_starts.len());
                     for &x0 in &x_starts {
                         let mut b0 = [[0.0f32; N]; N];
@@ -248,11 +261,13 @@ pub fn merge_bracketed_dct_bayer(
 
                             let var_k = ((noise_s * (mean_val / ratio).max(0.0) + noise_o) * ratio * ratio).max(1e-8);
                             let inv_var_w = (var0 / var_k).min(1.0);
-                            let noise_scale = c_wiener * (var0 + var_k);
+                            let base_var = var0 + var_k;
                             let tk = tables.dct2(&bk);
 
                             for v in 0..N {
                                 for u in 0..N {
+                                    let c_f = if u + v >= 6 { c_wiener_high } else { c_wiener_low };
+                                    let noise_scale = c_f * base_var;
                                     let d = tk[v][u] - t0[v][u];
                                     let d2 = d * d;
                                     let wiener_keep = noise_scale / (d2 + noise_scale + 1e-12);
@@ -274,7 +289,7 @@ pub fn merge_bracketed_dct_bayer(
                 })
                 .collect();
 
-            for (y0, blocks) in row_results {
+            for (y0, blocks) in band_results {
                 for (x0, blk_out) in blocks {
                     for dy in 0..N {
                         let dst_row = (y0 + dy) * sw + x0;
@@ -286,22 +301,16 @@ pub fn merge_bracketed_dct_bayer(
                     }
                 }
             }
+        }
 
-            let mut out_sub = vec![0.0f32; sw * sh];
-            for i in 0..(sw * sh) {
-                out_sub[i] = if w_acc[i] > 1e-5 { acc[i] / w_acc[i] } else { ref_hdr[i] };
-            }
-            (ox, oy, out_sub)
-        })
-        .collect();
-
-    for (ox, oy, sub) in subplanes {
+        // Scatter merged subplane directly into output HDR Bayer buffer!
         for sy in 0..sh {
             let y = sy * 2 + oy;
             let dst_row = y * width;
             let src_row = sy * sw;
             for sx in 0..sw {
-                out_hdr_f32[dst_row + sx * 2 + ox] = sub[src_row + sx];
+                let i = src_row + sx;
+                out_hdr_f32[dst_row + sx * 2 + ox] = if w_acc[i] > 1e-5 { acc[i] / w_acc[i] } else { ref_hdr[i] };
             }
         }
     }

@@ -4,7 +4,7 @@ use crate::color_math::eval_pchip_curve;
 
 /// Parses an Adobe/DaVinci `.cube` 3D LUT. Returns `[lut_size_as_f32, r, g, b, 1.0, ...]`.
 pub fn parse_cube_lut(bytes: &[u8]) -> Option<Vec<f32>> {
-    let text = std::str::from_utf8(bytes).ok()?;
+    let text = std::str::from_utf8(bytes).ok()?.trim_start_matches('\u{feff}');
     let mut lut_size = 0usize;
     let mut out = Vec::with_capacity(1 + 33 * 33 * 33 * 4);
     out.push(0.0);
@@ -159,7 +159,7 @@ pub fn parse_dcp_profile(bytes: &[u8]) -> Option<ParsedDcp> {
     let mut baseline_ev = 0.0f32;
 
     for i in 0..entry_count {
-        let off = ifd_off + 2 + i * 12;
+        let Some(off) = ifd_off.checked_add(2).and_then(|b| b.checked_add(i.saturating_mul(12))) else { break; };
         if off + 12 > bytes.len() { break; }
         let tag = rd_u16(bytes, off, le)?;
         let ty = rd_u16(bytes, off + 2, le)?;

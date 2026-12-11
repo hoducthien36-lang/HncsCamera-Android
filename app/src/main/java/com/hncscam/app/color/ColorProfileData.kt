@@ -3,7 +3,6 @@ package com.hncscam.app.color
 import android.content.Context
 import android.opengl.GLES30
 import com.hncscam.app.gl.GlKit
-import com.hncscam.app.nativecore.HncsNativeCore
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -59,14 +58,6 @@ class HsvLookTable(
             return HsvLookTable(hueDivs, satDivs, valDivs, encoding != 0, rgba)
         }
 
-        fun fromDngTriplets(hueDivs: Int, satDivs: Int, valDivs: Int, srgbEncoded: Boolean, triplets: FloatArray): HsvLookTable {
-            val count = valDivs * hueDivs * satDivs
-            val rgba = FloatArray(count * 4)
-            for (i in 0 until count) {
-                rgba[i * 4] = triplets[i * 3]; rgba[i * 4 + 1] = triplets[i * 3 + 1]; rgba[i * 4 + 2] = triplets[i * 3 + 2]; rgba[i * 4 + 3] = 0f
-            }
-            return HsvLookTable(hueDivs, satDivs, valDivs, srgbEncoded, rgba)
-        }
     }
 }
 
@@ -82,14 +73,6 @@ class ToneCurve1D(val samples: FloatArray) {
         return texId
     }
 
-    companion object {
-        fun fromKnots(xs: FloatArray, ys: FloatArray, numSamples: Int = 256): ToneCurve1D {
-            val samples = if (HncsNativeCore.isLoaded) {
-                HncsNativeCore.nativeEvalPchip(xs, ys, numSamples)
-            } else null
-            return ToneCurve1D(samples ?: FloatArray(numSamples) { it / (numSamples - 1f).coerceAtLeast(1f) })
-        }
-    }
 }
 
 class Rgb3dLut(val name: String, val size: Int, val rgbaData: FloatArray) {

@@ -24,7 +24,7 @@ sealed class ImportedColorAsset {
 object ExternalProfileLoader {
 
     fun loadAuto(fallbackName: String, inputStream: InputStream): ImportedColorAsset {
-        val bytes = inputStream.readBytes()
+        val bytes = inputStream.use { it.readBytes() }
         require(bytes.size >= 8) { "文件内容为空或过短" }
 
         // 1. PNG magic -> RawTherapee HaldCLUT

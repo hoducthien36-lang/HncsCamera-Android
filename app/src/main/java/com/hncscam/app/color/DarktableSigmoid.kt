@@ -13,7 +13,10 @@ data class SigmoidParams(
     val vignette: Float,
     val grain: Float,
     val shadowTintRgb: FloatArray,
-    val highlightTintRgb: FloatArray
+    val highlightTintRgb: FloatArray,
+    val vibrance: Float = 0.30f,
+    val saturation: Float = 1.08f,
+    val exposureGainMul: Float = 1.0f
 )
 
 object DarktableSigmoid {
@@ -30,7 +33,10 @@ object DarktableSigmoid {
         vignette: Float = 0f,
         grain: Float = 0f,
         shadowTintRgb: FloatArray = floatArrayOf(0f, 0f, 0f),
-        highlightTintRgb: FloatArray = floatArrayOf(0f, 0f, 0f)
+        highlightTintRgb: FloatArray = floatArrayOf(0f, 0f, 0f),
+        vibrance: Float = 0.30f,
+        saturation: Float = 1.08f,
+        exposureGainMul: Float = 1.0f
     ): SigmoidParams {
         val packed = if (HncsNativeCore.isLoaded) {
             HncsNativeCore.nativeSolveSigmoid(
@@ -53,10 +59,16 @@ object DarktableSigmoid {
                 vignette = vignette,
                 grain = grain,
                 shadowTintRgb = shadowTintRgb,
-                highlightTintRgb = highlightTintRgb
+                highlightTintRgb = highlightTintRgb,
+                vibrance = vibrance,
+                saturation = saturation,
+                exposureGainMul = exposureGainMul
             )
         } else {
-            SigmoidParams(0.1845f, 4.42f, 1.72f, 1.0f, preserveHue.toFloat(), IDENTITY, IDENTITY, vignette, grain, shadowTintRgb, highlightTintRgb)
+            SigmoidParams(
+                0.1845f, 4.42f, 1.72f, 1.0f, preserveHue.toFloat(), IDENTITY, IDENTITY,
+                vignette, grain, shadowTintRgb, highlightTintRgb, vibrance, saturation, exposureGainMul
+            )
         }
     }
 }

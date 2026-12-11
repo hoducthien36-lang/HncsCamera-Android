@@ -147,6 +147,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
             }.onSuccess { loaded ->
                 runOnUiThread {
                     if (isDestroyed || isFinishing) { loaded.recycle(); return@runOnUiThread }
+                    activeStyleTag = "GALLERY"
                     attachSourceBitmap(loaded, ownsBitmap = true)
                 }
             }.onFailure { e ->

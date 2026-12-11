@@ -41,7 +41,6 @@ class PreviewGlRenderer(
     @Volatile private var softwareGyroEisEnabled = false
     @Volatile private var liveIlluminantDayWeight = 0.65f
     @Volatile private var recordCinemaLog = false
-    @Volatile private var nightPreviewBoost = 1.0f
     @Volatile private var focusPeakingEnabled = false
 
     private var viewWidth = 1080
@@ -62,10 +61,6 @@ class PreviewGlRenderer(
         requestRenderCallback()
     }
 
-    fun setNightPreviewBoost(boost: Float) {
-        nightPreviewBoost = boost.coerceIn(1.0f, 3.0f)
-        requestRenderCallback()
-    }
 
     fun setSoftwareGyroEisEnabled(enabled: Boolean) {
         softwareGyroEisEnabled = enabled
@@ -190,7 +185,6 @@ class PreviewGlRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uUseExternalLut"), if (cubeLutTexId != 0) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uLutSize"), (profile.externalRgbLut?.size ?: 1).toFloat())
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uOutputCinemaLog"), if (outputCinemaLog) 1 else 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uNightPreviewBoost"), nightPreviewBoost)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uFocusPeaking"), if (focusPeakingEnabled && !outputCinemaLog) 1f else 0f)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uPreviewTexel"), 1f / previewWidth.coerceAtLeast(1), 1f / previewHeight.coerceAtLeast(1))
 

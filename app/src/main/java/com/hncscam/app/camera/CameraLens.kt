@@ -22,8 +22,9 @@ enum class LensRole(val label: String, val sortOrder: Int) {
 }
 
 enum class RawCaptureMode(val label: String) {
-    ZSL_INSTANT("ZSL瞬拍"),
+    MFSR_SUPER_RES("多帧超清"),
     HDR_BURST6("HDR+包围"),
+    ZSL_INSTANT("ZSL瞬拍"),
     ELECTRONIC_ND("电子ND"),
     SINGLE_RAW("单帧RAW");
 

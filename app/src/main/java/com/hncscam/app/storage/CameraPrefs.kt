@@ -22,7 +22,7 @@ class CameraPrefs(private val context: Context) {
         set(v) { prefs.edit().putInt("style_ord", v.ordinal).apply() }
 
     var captureMode: RawCaptureMode
-        get() = RawCaptureMode.entries.getOrNull(prefs.getInt("capture_mode", 0)) ?: RawCaptureMode.ZSL_INSTANT
+        get() = RawCaptureMode.entries.getOrNull(prefs.getInt("capture_mode", RawCaptureMode.MFSR_SUPER_RES.ordinal)) ?: RawCaptureMode.MFSR_SUPER_RES
         set(v) { prefs.edit().putInt("capture_mode", v.ordinal).apply() }
 
     var stabilizationMode: StabilizationMode

@@ -20,6 +20,7 @@ uniform mat3 uOutsetMat;
 uniform vec2 uEffects;
 uniform vec3 uShadowTint;
 uniform vec3 uHighlightTint;
+uniform vec3 uColorDrive; // (vibrance, saturation, exposureGainMul)
 
 uniform sampler3D uCubeLutTex;
 uniform int uUseExternalLut;
@@ -175,7 +176,9 @@ vec3 applyAcesGamutCompression(vec3 linSrgb) {
 }
 
 vec3 developProPhotoToDisplay(vec3 proLin, vec2 uv, bool isRaw) {
-    vec3 preSrgb = PROPHOTO_TO_SRGB * proLin;
+    // Apply per-style exposure bias (e.g. airy Canon Portrait +14%, moody Leica -5%)
+    vec3 expPro = proLin * mix(1.0, uColorDrive.z, isRaw ? 1.0 : 0.65);
+    vec3 preSrgb = PROPHOTO_TO_SRGB * expPro;
     vec3 safeSrgb = applyAcesGamutCompression(preSrgb);
     vec3 safePro = max(SRGB_TO_PROPHOTO * safeSrgb, vec3(0.0));
     vec3 lookedPro = applyDngHsvLookTable(safePro);
@@ -196,16 +199,18 @@ vec3 developProPhotoToDisplay(vec3 proLin, vec2 uv, bool isRaw) {
     }
 
     float luma = dot(displayLin, vec3(0.2126, 0.7152, 0.0722));
-    // Subtle natural vibrance restoration in RAW mode (lifts dull mid-saturation colors without clipping vivid reds!)
-    if (isRaw) {
+    // Per-style perceptual vibrance & saturation drive (replaces dull flat DNG look with vivid, distinct brand color!)
+    {
         float cMax = max(displayLin.r, max(displayLin.g, displayLin.b));
         float cMin = min(displayLin.r, min(displayLin.g, displayLin.b));
         float sat = (cMax > 1e-4) ? ((cMax - cMin) / cMax) : 0.0;
-        float vibGain = 1.0 + 0.14 * (1.0 - sat * 0.65);
-        displayLin = clamp(vec3(luma) + (displayLin - vec3(luma)) * vibGain, 0.0, 1.0);
+        float vibStrength = isRaw ? uColorDrive.x : (uColorDrive.x * 0.45);
+        float satScale = isRaw ? uColorDrive.y : mix(1.0, uColorDrive.y, 0.55);
+        float totalChroma = satScale * (1.0 + vibStrength * (1.0 - sat * 0.50));
+        displayLin = clamp(vec3(luma) + (displayLin - vec3(luma)) * totalChroma, 0.0, 1.0);
     }
-    float midGate = smoothstep(0.01, 0.10, luma) * (1.0 - smoothstep(0.82, 0.99, luma));
-    displayLin = clamp(displayLin + mix(uShadowTint, uHighlightTint, smoothstep(0.08, 0.65, luma)) * midGate, 0.0, 1.0);
+    float midGate = smoothstep(0.01, 0.10, luma) * (1.0 - smoothstep(0.84, 0.99, luma));
+    displayLin = clamp(displayLin + mix(uShadowTint, uHighlightTint, smoothstep(0.10, 0.62, luma)) * midGate, 0.0, 1.0);
 
     vec3 srgb = linearToSrgb(displayLin);
 
@@ -255,7 +260,6 @@ precision highp float;
 
 uniform samplerExternalOES uCameraTex;
 uniform int uOutputCinemaLog;
-uniform float uNightPreviewBoost;
 uniform float uFocusPeaking; // 0.0 = off, 1.0 = active when Manual Focus engaged
 uniform vec2 uPreviewTexel;
 in vec2 vTexCoord;
@@ -271,10 +275,6 @@ vec3 linearToCinemaLog(vec3 x) {
 
 void main() {
     vec3 linSrgb = srgbToLinear(texture(uCameraTex, vTexCoord).rgb);
-    if (uNightPreviewBoost > 1.01 && uOutputCinemaLog == 0) {
-        // Gentle shadow lift in dark rooms without blowing highlights
-        linSrgb = linSrgb * uNightPreviewBoost / (vec3(1.0) + linSrgb * (uNightPreviewBoost - 1.0) * 0.65);
-    }
     if (uOutputCinemaLog == 1) {
         fragColor = vec4(linearToCinemaLog(linSrgb), 1.0);
         return;
@@ -761,7 +761,11 @@ vec3 denoiseAnscombe(vec2 uv, vec3 centerPro) {
     // while cleaning chroma noise cleanly across the whole frame.
     float cLumaLin = max(cOpp.x * cOpp.x - 0.002, 0.0);
     float lumaBlend = mix(0.24, 0.03, smoothstep(0.01, 0.09, cLumaLin));
-    vec3 outOpp = vec3(mix(cOpp.x, accL / wSumL, lumaBlend), accC / wSumC);
+    // Protect Stage-1 radially CA-corrected corners from pulling uncorrected neighbor fringes back in!
+    vec2 dvCa = uv - vec2(0.5);
+    float caMag = (abs(uCaRadialRB.x) + abs(uCaRadialRB.y)) * dot(dvCa, dvCa) * 2.0;
+    float chromaBlend = 1.0 - smoothstep(0.001, 0.006, caMag) * 0.72;
+    vec3 outOpp = vec3(mix(cOpp.x, accL / wSumL, lumaBlend), mix(cOpp.yz, accC / wSumC, chromaBlend));
     return anscombeOppToPro(outOpp);
 }
 
@@ -793,27 +797,52 @@ void main() {
     vec3 pro = cleanPro * localGain;
 
 
-    // Spatially-Varying Regularized Optical PSF Deconvolution (peels away mobile lens center-to-corner PSF blur!)
+    // 2-Scale Perceptual Optical Acutance + Micro-Contrast Clarity (in uniform-noise sqrt luminance space!)
     float lC = max(dot(pro, vec3(0.288, 0.712, 0.0001)), 1e-5);
+    float yC = sqrt(lC);
+    float gainScale = uGlobalGain * localGain;
     vec2 dvLens = sampleUv - vec2(0.5);
     float rLens2 = clamp(dot(dvLens, dvLens) * 2.0, 0.0, 1.0);
-    float psfStep = 1.0 + 0.55 * rLens2;
-    float lE = max(dot(fetchPro(sampleUv + vec2(uTexelSize.x * psfStep, 0.0)), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lW = max(dot(fetchPro(sampleUv - vec2(uTexelSize.x * psfStep, 0.0)), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lS = max(dot(fetchPro(sampleUv + vec2(0.0, uTexelSize.y * psfStep)), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lN = max(dot(fetchPro(sampleUv - vec2(0.0, uTexelSize.y * psfStep)), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lNE = max(dot(fetchPro(sampleUv + vec2( uTexelSize.x, -uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lNW = max(dot(fetchPro(sampleUv + vec2(-uTexelSize.x, -uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lSE = max(dot(fetchPro(sampleUv + vec2( uTexelSize.x,  uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
-    float lSW = max(dot(fetchPro(sampleUv + vec2(-uTexelSize.x,  uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)), 1e-5) * uGlobalGain * localGain;
+    float psfStep = 1.0 + 0.40 * rLens2;
 
-    float lPsf = (4.0 * lC + 2.0 * (lE + lW + lS + lN) + (lNE + lNW + lSE + lSW)) * 0.0625;
-    float rlRatio = clamp(lC / max(lPsf, 1e-5), 0.76, 1.32);
-    float diffL = lC - lPsf;
-    float coring = smoothstep(0.005, 0.022, abs(diffL)) * smoothstep(0.025, 0.14, lC);
-    float cornerBoost = 1.0 + 0.35 * rLens2;
-    float deconvStrength = clamp((uDetailBoost - 1.0) * 2.2 * cornerBoost, 0.0, 0.55) * coring;
-    pro *= mix(1.0, rlRatio, deconvStrength);
+    // Scale 1: 9-tap fine optical PSF kernel (restores crisp text, glass edges, wood grain!)
+    float yE  = sqrt(max(dot(fetchPro(sampleUv + vec2( uTexelSize.x * psfStep, 0.0)), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float yW  = sqrt(max(dot(fetchPro(sampleUv - vec2( uTexelSize.x * psfStep, 0.0)), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float yS  = sqrt(max(dot(fetchPro(sampleUv + vec2(0.0,  uTexelSize.y * psfStep)), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float yN  = sqrt(max(dot(fetchPro(sampleUv - vec2(0.0,  uTexelSize.y * psfStep)), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float yNE = sqrt(max(dot(fetchPro(sampleUv + vec2( uTexelSize.x, -uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float yNW = sqrt(max(dot(fetchPro(sampleUv + vec2(-uTexelSize.x, -uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float ySE = sqrt(max(dot(fetchPro(sampleUv + vec2( uTexelSize.x,  uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float ySW = sqrt(max(dot(fetchPro(sampleUv + vec2(-uTexelSize.x,  uTexelSize.y) * psfStep), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    float yFine = (4.0 * yC + 2.0 * (yE + yW + yS + yN) + (yNE + yNW + ySE + ySW)) * 0.0625;
+
+    // Scale 2: 8-tap radius-4.5px Clarity ring (3D micro-contrast & texture depth!)
+    const vec2 clarOffs[8] = vec2[8](
+        vec2( 4.5,  0.0), vec2(-4.5,  0.0), vec2( 0.0,  4.5), vec2( 0.0, -4.5),
+        vec2( 3.2,  3.2), vec2(-3.2,  3.2), vec2( 3.2, -3.2), vec2(-3.2, -3.2)
+    );
+    float yMedSum = yC;
+    for (int i = 0; i < 8; i++) {
+        vec2 cUv = clamp(sampleUv + clarOffs[i] * uTexelSize, vec2(0.001), vec2(0.999));
+        yMedSum += sqrt(max(dot(fetchPro(cUv), vec3(0.288, 0.712, 0.0001)) * gainScale, 1e-5));
+    }
+    float yMed = yMedSum * (1.0 / 9.0);
+
+    float dFine = yC - yFine;
+    float dMed  = yC - yMed;
+    // Adaptive noise coring in uniform-noise sqrt space (never amplifies shadow noise!)
+    float nFloor = max(uSigmaAnscombe * 0.35, 0.0045);
+    float fineGate = smoothstep(nFloor, nFloor * 3.2, abs(dFine)) * smoothstep(0.05, 0.16, yC);
+    // Smooth tanh anti-halo soft-clamp prevents white ringing on sharp monitor/curtain boundaries!
+    float dFineClean = tanh(dFine * 7.5) / 7.5;
+    float dMedClean  = tanh(dMed * 3.8) / 3.8;
+
+    float cornerBoost = 1.0 + 0.25 * rLens2;
+    float fineAmt = (1.85 * cornerBoost) * uDetailBoost * fineGate;
+    float clarAmt = 0.26;
+    float ySharp = max(yC + dFineClean * fineAmt + dMedClean * clarAmt, 0.0);
+    float sharpRatio = clamp((ySharp * ySharp) / lC, 0.62, 1.65);
+    pro *= sharpRatio;
 
 
     fragColor = vec4(developProPhotoToDisplay(pro, vTexCoord, true), 1.0);
@@ -1084,6 +1113,10 @@ void main() {
 precision highp float;
 
 uniform sampler2D uMfsrRgbTex;
+uniform sampler2D uLensShadingTex;
+uniform int uHasLensShading;
+uniform float uRawZoom;
+uniform vec2 uTexelSize;
 uniform float uBaseExposureGain;
 uniform mat3 uCamToProPhoto;
 uniform int uLogEncodeOutput;
@@ -1092,7 +1125,42 @@ in vec2 vTexCoord;
 out vec4 fragColor;
 
 void main() {
-    vec3 wbRgb = max(texture(uMfsrRgbTex, vTexCoord).rgb, vec3(0.0)) * uBaseExposureGain;
+    vec4 sampleVal = texture(uMfsrRgbTex, vTexCoord);
+    vec3 wbRgb = max(sampleVal.rgb, vec3(0.0));
+    float clipTrack = clamp(sampleVal.a, 0.0, 1.0);
+
+    // 1. Apply Camera2 Lens Shading Map in exact sensor UV coordinates (fixes 2-stop corner vignetting & tint!)
+    if (uHasLensShading == 1) {
+        vec2 sensorUv = (vTexCoord - vec2(0.5)) / max(1.0, uRawZoom) + vec2(0.5);
+        vec4 gains = texture(uLensShadingTex, clamp(sensorUv, vec2(0.0), vec2(1.0)));
+        wbRgb *= vec3(gains.r, 0.5 * (gains.g + gains.b), gains.a);
+    }
+
+    // 2. Highlight Reconstruction (prevents pink/magenta clipped highlights when Green saturates before R/B!)
+    float hiCeiling = max(wbRgb.r, max(wbRgb.g, wbRgb.b));
+    wbRgb = mix(wbRgb, vec3(hiCeiling), smoothstep(0.92, 0.99, clipTrack));
+
+    // 3. Axial Purple/Green Edge Defringing
+    float gE = texture(uMfsrRgbTex, clamp(vTexCoord + vec2(uTexelSize.x * 2.0, 0.0), vec2(0.0), vec2(1.0))).g;
+    float gW = texture(uMfsrRgbTex, clamp(vTexCoord - vec2(uTexelSize.x * 2.0, 0.0), vec2(0.0), vec2(1.0))).g;
+    float gS = texture(uMfsrRgbTex, clamp(vTexCoord + vec2(0.0, uTexelSize.y * 2.0), vec2(0.0), vec2(1.0))).g;
+    float gN = texture(uMfsrRgbTex, clamp(vTexCoord - vec2(0.0, uTexelSize.y * 2.0), vec2(0.0), vec2(1.0))).g;
+    float gMax = max(max(gE, gW), max(gS, gN));
+    float gMin = min(min(gE, gW), min(gS, gN));
+    float edgeGate = smoothstep(0.42, 0.78, (gMax - gMin) / (gMax + 0.05));
+    float purpleEx = min(wbRgb.r, wbRgb.b) - wbRgb.g;
+    float greenEx  = wbRgb.g - max(wbRgb.r, wbRgb.b);
+    float pMask = edgeGate * smoothstep(0.04, 0.16, purpleEx / (hiCeiling + 0.04));
+    float gMask = edgeGate * smoothstep(0.05, 0.18, greenEx / (hiCeiling + 0.04));
+    if (pMask > 0.001) {
+        float luma = dot(wbRgb, vec3(0.2126, 0.7152, 0.0722));
+        wbRgb = mix(wbRgb, vec3(luma), pMask * 0.75);
+    } else if (gMask > 0.001) {
+        float luma = dot(wbRgb, vec3(0.2126, 0.7152, 0.0722));
+        wbRgb = mix(wbRgb, vec3(luma), gMask * 0.55);
+    }
+
+    wbRgb *= uBaseExposureGain;
     vec3 proLin = max(uCamToProPhoto * wbRgb, vec3(0.0));
     if (uLogEncodeOutput == 1) {
         vec3 enc = clamp((log2(proLin + vec3(1e-4)) + 13.3) / 17.0, 0.0, 1.0);

@@ -63,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMoreMenu: TextView
     private lateinit var moreMenuScroll: View
     private lateinit var moreMenuContainer: LinearLayout
+    private lateinit var cameraPickerScroll: View
     private lateinit var cameraPickerPopup: LinearLayout
     private lateinit var tvRecTimer: TextView
     private lateinit var tvZoomHud: TextView
@@ -104,12 +105,15 @@ class MainActivity : AppCompatActivity() {
     private var activeLens: CameraLensInfo? = null
     private var lastRearLens: CameraLensInfo? = null
     private var isCameraOpenRequested = false
+    private var activeSessionIsRaw = false
+    private var activeSessionZsl = false
+    private var activeSession50Mp = false
     private var orientationListener: OrientationEventListener? = null
 
     @Volatile private var activeStyle = ColorStyle.HASSELBLAD_HNCS
     @Volatile private var importedDcp: ImportedColorAsset.DcpProfile? = null
     @Volatile private var importedLut: Rgb3dLut? = null
-    @Volatile private var rawCaptureMode = RawCaptureMode.ZSL_INSTANT
+    @Volatile private var rawCaptureMode = RawCaptureMode.MFSR_SUPER_RES
     @Volatile private var ultraHdrEnabled = true
     @Volatile private var saveDngEnabled = false
     @Volatile private var deviceOrientationDeg = 0
@@ -244,6 +248,7 @@ class MainActivity : AppCompatActivity() {
         btnMoreMenu = findViewById(R.id.btnMoreMenu)
         moreMenuScroll = findViewById(R.id.moreMenuScroll)
         moreMenuContainer = findViewById(R.id.moreMenuContainer)
+        cameraPickerScroll = findViewById(R.id.cameraPickerScroll)
         cameraPickerPopup = findViewById(R.id.cameraPickerPopup)
         tvRecTimer = findViewById(R.id.tvRecTimer)
         tvZoomHud = findViewById(R.id.tvZoomHud)
@@ -271,16 +276,10 @@ class MainActivity : AppCompatActivity() {
             backgroundHandler = cameraHandler,
             onCameraOpened = { lens, previewSize, isRaw, hwEisActive, zslActive, is50Mp ->
                 previewRenderer.setCameraPreviewSize(previewSize, lens.sensorOrientation)
-                previewRenderer.setSoftwareGyroEisEnabled(stabilizationMode == StabilizationMode.HYBRID && !hwEisActive)
+                previewRenderer.setSoftwareGyroEisEnabled(isVideoMode && stabilizationMode == StabilizationMode.HYBRID && !hwEisActive)
                 runOnUiThread {
-                    val modeTag = when {
-                        isVideoMode -> videoProfile.label
-                        is50Mp -> "${lens.fullSensorMp}MP 全像素"
-                        isRaw && zslActive -> "ZSL RAW"
-                        isRaw -> rawCaptureMode.label
-                        else -> "纯净模式"
-                    }
-                    tvPipelineBadge.text = "${lens.displayTitle} ${lens.eq35mm}mm f/${String.format(Locale.US, "%.1f", lens.aperture)} · $modeTag ▾"
+                    activeSessionIsRaw = isRaw; activeSessionZsl = zslActive; activeSession50Mp = is50Mp
+                    refreshPipelineBadge()
                     btnFlash.visibility = if (lens.hasFlash) View.VISIBLE else View.GONE
                     btnCameraFlip.text = if (lens.isFront) "后摄 ↻" else "前摄 ↻"
                     proDial.bindLensTelemetry(lens, isRaw, is50Mp, isVideoMode)
@@ -289,8 +288,20 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onPreviewIlluminantChanged = { w -> previewRenderer.setLiveIlluminantDayWeight(w) },
-            onLowLightBoostStateChanged = {},
-            onRawBurstReady = { snaps, zsl, nd -> handleRawBurst(snaps, zsl, nd) },
+            onHlg10Fallback = {
+                runOnUiThread {
+                    if (isRecording && recordingUsingHlg10) {
+                        isRecording = false; recordingUsingHlg10 = false
+                        mainHandler.removeCallbacks(recTimerRunnable)
+                        tvRecTimer.visibility = View.GONE
+                        updateShutterAppearance()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            developHandler.post { hlg10Encoder?.stopAndDiscard() }
+                        }
+                    }
+                }
+            },
+            onRawBurstReady = { snaps, zsl, nd, mfsr -> handleRawBurst(snaps, zsl, nd, mfsr) },
             onJpegFallbackReady = ::handleJpegFallback,
             onError = { msg ->
                 isTriggeringShutter.set(false)
@@ -337,7 +348,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPopups() {
         CameraMenuHelper.populateLensPicker(this, cameraPickerPopup, detectedLenses, activeLens) { lens ->
-            cameraPickerPopup.visibility = View.GONE
+            cameraPickerScroll.visibility = View.GONE
             switchToLens(lens)
         }
         val items = listOf(
@@ -345,13 +356,14 @@ class MainActivity : AppCompatActivity() {
                 rawCaptureMode = rawCaptureMode.next()
                 prefs.captureMode = rawCaptureMode
                 cameraController.setZslEnabled(!isVideoMode && rawCaptureMode == RawCaptureMode.ZSL_INSTANT)
+                refreshPipelineBadge()
                 refreshPopups()
             },
             MenuActionItem(stabilizationMode.label, highlighted = stabilizationMode != StabilizationMode.OFF) {
                 stabilizationMode = stabilizationMode.next()
                 prefs.stabilizationMode = stabilizationMode
                 cameraController.updateStabilizationMode(stabilizationMode) { hwEis ->
-                    previewRenderer.setSoftwareGyroEisEnabled(stabilizationMode == StabilizationMode.HYBRID && !hwEis)
+                    previewRenderer.setSoftwareGyroEisEnabled(isVideoMode && stabilizationMode == StabilizationMode.HYBRID && !hwEis)
                 }
                 refreshPopups()
             },
@@ -416,8 +428,8 @@ class MainActivity : AppCompatActivity() {
         glViewfinder.setOnTouchListener { v, ev ->
             scaleDetector.onTouchEvent(ev)
             if (ev.action == MotionEvent.ACTION_UP && !isPinching && ev.pointerCount == 1) {
-                if (cameraPickerPopup.visibility == View.VISIBLE || moreMenuScroll.visibility == View.VISIBLE) {
-                    cameraPickerPopup.visibility = View.GONE; moreMenuScroll.visibility = View.GONE
+                if (cameraPickerScroll.visibility == View.VISIBLE || moreMenuScroll.visibility == View.VISIBLE) {
+                    cameraPickerScroll.visibility = View.GONE; moreMenuScroll.visibility = View.GONE
                 } else if (v.width > 0 && v.height > 0) {
                     val fx = (ev.x / v.width).coerceIn(0.05f, 0.95f)
                     val fy = (ev.y / v.height).coerceIn(0.05f, 0.95f)
@@ -472,7 +484,7 @@ class MainActivity : AppCompatActivity() {
 
         tvPipelineBadge.setOnClickListener {
             moreMenuScroll.visibility = View.GONE
-            cameraPickerPopup.visibility = if (cameraPickerPopup.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            cameraPickerScroll.visibility = if (cameraPickerScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
 
         btnFlash.setOnClickListener {
@@ -486,7 +498,7 @@ class MainActivity : AppCompatActivity() {
             btnProPanel.setTextColor(ContextCompat.getColor(this, if (shown) R.color.accent_hasselblad else R.color.text_primary))
         }
         btnMoreMenu.setOnClickListener {
-            cameraPickerPopup.visibility = View.GONE; refreshPopups()
+            cameraPickerScroll.visibility = View.GONE; refreshPopups()
             moreMenuScroll.visibility = if (moreMenuScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
         btnClearLut.setOnClickListener {
@@ -503,11 +515,11 @@ class MainActivity : AppCompatActivity() {
             if (next == VideoColorProfile.APV_MASTER && (Build.VERSION.SDK_INT < 36 || !TenBitHlgVideoEncoder.isApvHardwareEncoderAvailable())) {
                 toast("系统未开放 APV 编码器，已切至 Cinema Log"); next = VideoColorProfile.CINEMA_LOG
             }
-            videoProfile = next; btnVideoProfile.text = videoProfile.label
+            videoProfile = next; btnVideoProfile.text = videoProfile.label; refreshPipelineBadge()
         }
 
         btnCameraFlip.setOnClickListener {
-            moreMenuScroll.visibility = View.GONE; cameraPickerPopup.visibility = View.GONE
+            moreMenuScroll.visibility = View.GONE; cameraPickerScroll.visibility = View.GONE
             val cur = activeLens ?: return@setOnClickListener
             val target = if (cur.isFront) {
                 lastRearLens ?: detectedLenses.firstOrNull { !it.isFront }
@@ -518,7 +530,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnCameraFlip.setOnLongClickListener {
             moreMenuScroll.visibility = View.GONE
-            cameraPickerPopup.visibility = View.VISIBLE
+            cameraPickerScroll.visibility = View.VISIBLE
             true
         }
 
@@ -538,7 +550,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerShutterAction() {
-        cameraPickerPopup.visibility = View.GONE; moreMenuScroll.visibility = View.GONE
+        cameraPickerScroll.visibility = View.GONE; moreMenuScroll.visibility = View.GONE
         btnShutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (isVideoMode) {
             if (isRecording) stopVideoRecording() else requestStartVideoRecording()
@@ -546,11 +558,23 @@ class MainActivity : AppCompatActivity() {
             if (pendingDevJobs.get() >= 3) { toast("后台队列已满，请稍候"); return }
             if (!isTriggeringShutter.compareAndSet(false, true)) return
             shutterFlash.alpha = 0.40f; shutterFlash.animate().alpha(0f).setDuration(110).start()
-            mainHandler.removeCallbacks(shutterUnlockGuard); mainHandler.postDelayed(shutterUnlockGuard, 3500L)
+            mainHandler.removeCallbacks(shutterUnlockGuard); mainHandler.postDelayed(shutterUnlockGuard, if (rawCaptureMode == RawCaptureMode.ELECTRONIC_ND) 5500L else 4200L)
             val lens = activeLens
             val rot = if (lens != null) computePhotoRotation(lens.sensorOrientation, lens.isFront, deviceOrientationDeg) else 90
             cameraController.capturePhoto(rawCaptureMode, rot)
         }
+    }
+
+    private fun refreshPipelineBadge() {
+        val lens = activeLens ?: return
+        val modeTag = when {
+            isVideoMode -> videoProfile.label
+            activeSession50Mp -> "${lens.fullSensorMp}MP 全像素"
+            activeSessionIsRaw && activeSessionZsl -> "ZSL RAW"
+            activeSessionIsRaw -> rawCaptureMode.label
+            else -> "纯净模式"
+        }
+        tvPipelineBadge.text = "${lens.displayTitle} ${lens.eq35mm}mm f/${String.format(Locale.US, "%.1f", lens.aperture)} · $modeTag ▾"
     }
 
     private fun setCaptureMode(video: Boolean) {
@@ -559,7 +583,12 @@ class MainActivity : AppCompatActivity() {
         tabPhoto.setTextColor(ContextCompat.getColor(this, if (!video) R.color.accent_hasselblad else R.color.text_secondary))
         tabVideo.setTextColor(ContextCompat.getColor(this, if (video) R.color.accent_hasselblad else R.color.text_secondary))
         btnVideoProfile.visibility = if (video) View.VISIBLE else View.GONE
+        cameraController.setVideoMode(video) { hwEis -> previewRenderer.setSoftwareGyroEisEnabled(video && stabilizationMode == StabilizationMode.HYBRID && !hwEis) }
+        if (video && activeSession50Mp) cameraController.setFullResolution50Mp(false)
+        else if (!video && proDial.fullRes50MpEnabled) cameraController.setFullResolution50Mp(true)
         cameraController.setZslEnabled(!video && rawCaptureMode == RawCaptureMode.ZSL_INSTANT)
+        activeLens?.let { proDial.bindLensTelemetry(it, activeSessionIsRaw, activeSession50Mp && !video, video) }
+        refreshPipelineBadge()
         updateShutterAppearance()
     }
 
@@ -590,7 +619,7 @@ class MainActivity : AppCompatActivity() {
                 cameraController.reconfigureForHlg10Video(started.inputSurface)
                 isRecording = true; recordStartMs = SystemClock.elapsedRealtime()
                 tvRecTimer.visibility = View.VISIBLE; mainHandler.post(recTimerRunnable); updateShutterAppearance()
-            }.onFailure { recordingUsingHlg10 = false; startGlVideoRecording(withAudio, false) }
+            }.onFailure { recordingUsingHlg10 = false; hlg10Encoder?.stopAndDiscard(); startGlVideoRecording(withAudio, false) }
             return
         }
         recordingUsingHlg10 = false
@@ -623,7 +652,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveVideoFile(file: java.io.File?, tag: String, msg: String) {
         if (file == null) { runOnUiThread { toast("录像时间过短，未保存") }; return }
-        val thumb = runCatching { MediaMetadataRetriever().run { setDataSource(file.absolutePath); val f = getFrameAtTime(0); release(); f } }.getOrNull()
+        val thumb = runCatching {
+            val mmr = MediaMetadataRetriever()
+            try { mmr.setDataSource(file.absolutePath); mmr.getFrameAtTime(0) } finally { runCatching { mmr.release() } }
+        }.getOrNull()
         runCatching { PhotoStorage.saveVideoToGallery(this, file, tag) }
             .onSuccess { uri -> runOnUiThread { updateGalleryThumb(uri, true, thumb); toast(msg) } }
             .onFailure { e -> runOnUiThread { toast("保存视频失败: ${e.message}") } }
@@ -685,7 +717,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { tvBusyIndicator.text = "后台洗片 $cnt"; tvBusyIndicator.visibility = if (cnt > 0) View.VISIBLE else View.GONE }
     }
 
-    private fun handleRawBurst(frames: List<RawFrameSnapshot>, fromZsl: Boolean, isElectronicNd: Boolean) {
+    private fun handleRawBurst(frames: List<RawFrameSnapshot>, fromZsl: Boolean, isElectronicNd: Boolean, isMfsrMode: Boolean) {
         isTriggeringShutter.set(false); mainHandler.removeCallbacks(shutterUnlockGuard)
         pendingDevJobs.incrementAndGet(); updateQueueBadge()
 
@@ -702,7 +734,7 @@ class MainActivity : AppCompatActivity() {
 
                 val params = SensorColorMath.extractParams(ref.characteristics, ref.captureResult)
                 val dev = gpuDeveloper.developRawBurst(
-                    ordered, params, profile, ev, ref.zoomRatio, rot, isElectronicNd, useUltraHdr
+                    ordered, params, profile, ev, ref.zoomRatio, rot, isElectronicNd, useUltraHdr, isMfsrMode
                 )
                 PhotoSessionCache.store(dev.bitmap, profile.label)
                 val saveRot = if (dev.alreadyRotatedUpright) 0 else rot
@@ -776,10 +808,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacksAndMessages(null); gyroStabilizer.stop(); videoRecorder.stopAndDiscard()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) hlg10Encoder?.stopAndDiscard()
+        mainHandler.removeCallbacksAndMessages(null); gyroStabilizer.stop()
         cameraController.close(); previewRenderer.release()
-        developHandler.post { gpuDeveloper.release() }
+        developHandler.post {
+            videoRecorder.stopAndDiscard()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) hlg10Encoder?.stopAndDiscard()
+            gpuDeveloper.release()
+        }
         cameraThread.quitSafely(); developThread.quitSafely(); super.onDestroy()
     }
 }
