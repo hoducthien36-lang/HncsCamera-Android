@@ -1,13 +1,91 @@
 package com.hncscam.app.gl
 
+import android.opengl.EGL14
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
+import android.opengl.GLSurfaceView
 import com.hncscam.app.color.SigmoidParams
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGL10
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
 
 object GlKit {
+
+    const val EGL_RECORDABLE_ANDROID = 0x3142
+
+    /**
+     * Requests an OpenGL ES 3.0 EGLConfig with EGL_RECORDABLE_ANDROID enabled so
+     * MediaRecorder's encoder Surface can share the viewfinder EGLContext directly.
+     */
+    class RecordableEglConfigChooser : GLSurfaceView.EGLConfigChooser {
+        override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
+            val withRecordable = intArrayOf(
+                EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL10.EGL_NONE
+            )
+            val fallback = intArrayOf(
+                EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_RENDERABLE_TYPE, 0x0040,
+                EGL10.EGL_NONE
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val num = IntArray(1)
+            if (egl.eglChooseConfig(display, withRecordable, configs, 1, num) && num[0] > 0 && configs[0] != null) {
+                return configs[0]!!
+            }
+            if (egl.eglChooseConfig(display, fallback, configs, 1, num) && num[0] > 0 && configs[0] != null) {
+                return configs[0]!!
+            }
+            error("Unable to find OpenGL ES 3.0 EGLConfig")
+        }
+    }
+
+    fun chooseEgl14ConfigForContext(
+        display: android.opengl.EGLDisplay,
+        context: android.opengl.EGLContext
+    ): android.opengl.EGLConfig {
+        val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
+        val num = IntArray(1)
+        val cfgId = IntArray(1)
+        if (EGL14.eglQueryContext(display, context, EGL14.EGL_CONFIG_ID, cfgId, 0) && cfgId[0] > 0) {
+            val byId = intArrayOf(EGL14.EGL_CONFIG_ID, cfgId[0], EGL14.EGL_NONE)
+            if (EGL14.eglChooseConfig(display, byId, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null) {
+                return configs[0]!!
+            }
+        }
+        val withRec = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, 0x0040,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL_RECORDABLE_ANDROID, 1,
+            EGL14.EGL_NONE
+        )
+        if (EGL14.eglChooseConfig(display, withRec, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null) {
+            return configs[0]!!
+        }
+        val fallback = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, 0x0040,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_NONE
+        )
+        EGL14.eglChooseConfig(display, fallback, 0, configs, 0, 1, num, 0)
+        return configs[0] ?: error("No EGL14 recordable config")
+    }
+
+    fun supportsHalfFloatFbo(): Boolean {
+        val exts = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: return false
+        return exts.contains("EXT_color_buffer_float") || exts.contains("EXT_color_buffer_half_float")
+    }
 
     fun createQuadBuffer(): FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
         .order(ByteOrder.nativeOrder())

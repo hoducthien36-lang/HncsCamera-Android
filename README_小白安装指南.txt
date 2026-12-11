@@ -1,16 +1,13 @@
 ==================================================
-HNCS 胶片相机 v2.0.0（开源专业色彩科学引擎版）
+HNCS 胶片相机 v11.0.0-rust（计算摄影画质天花板版）
 ==================================================
 
-核心色彩架构（融合 darktable + RawTherapee / Adobe DNG 1.7 开源标准）：
-1. 12-bit RAW 底层显影 + 自动读取安卓 Post-RAW 曝光增益，解决手机 RAW 普遍偏暗问题。
-2. DNG 双光源色温插值 + Bradford 色适应，还原准色 ProPhoto RGB 宽色域底片。
-3. 5 套内置 36×12×8 ProPhoto-HSV 三维色度表（哈苏 HNCS / 徕卡经典 / 佳能人像 / 尼康风光 / 索尼 FL）。
-4. 完整移植 darktable Sigmoid 广义对数逻辑曲线 + CIE xy 原色旋转衰减矩阵，高光丝滑滚降。
-5. 点右上角「导入色彩」原生支持三大专业格式：
-   - .dcp （Adobe Lightroom / RawTherapee / DCamProf / GitHub 开源 HNCS.dcp 相机配置文件）
-   - .cube（达芬奇 / Lightroom 3D LUT）
-   - .png （RawTherapee 开源胶片模拟 HaldCLUT，如富士、柯达胶片包）
-
-云端打包方法：
-把压缩包全部解压，拖进原来的 GitHub 仓库覆盖上传 -> 点 Commit changes -> 等 Actions 变绿后下载 app-debug.apk 安装。
+本次全面攻克 4 道物理画质天花板（8核 Rayon Rust 原生核心 + Adreno 840 GPU + Hexagon NPU）：
+1. 真正混合包围曝光 + 8×8 2D DCT 频域维纳融合（`rust/src/dct_merge.rs`，Google HDR+ 完整架构）：
+   - 在「HDR+包围」模式下，自动连拍 4 帧正常曝光（拉满暗部信噪比）+ 2 帧 -2.0 EV 欠曝高光帧（实打实多出 2 档物理高光动态范围，绝不死白）；
+   - 8 核 Oryon 并行在 4 个 CFA 子平面跑重叠 Hann 窗 8×8 频域维纳滤波，既洗净暗部噪点又保住高频锐度、零块缝、零鬼影。
+2. 多帧亚像素拜耳各向异性核重投影超分（`rust/src/mfsr_splat.rs`，Wronski SIGGRAPH 2019 完整架构）：
+   - 当数码变焦 ≥ 1.8x（尤其搭配 iQOO 15 3x 潜望长焦拍 6x~9x！）时自动激活，绕开单帧解拜耳，直接用结构张量椭圆核把多帧真实 R/G/B 亚像素采样重投影到高分辨率网格，100% 物理真实、零 AI 脑补！
+3. 空变物理光学 PSF 反卷积（中心到边角渐进复原）+ ACES 1.3/2.0 色域压缩 + 物理胶片光晕（Halation）：
+   - 剥离手机镜片边角衍射软模糊、彻底治好夜晚蓝紫/红色 LED 霓虹灯拍成一片死色块的顽疾，并在高光边缘叠加极其克制的胶片片基红光柔晕（可在「更多 ▾」开关）。
+4. 新增「iQOO 硬件与算力体检报告」（在右上角「更多 ▾」最底部）：一键查看 Rust 核心、每颗物理镜头的真实 50MP / RAW / HLG10 / APV / 混合 AE / 夜视开放情况。
