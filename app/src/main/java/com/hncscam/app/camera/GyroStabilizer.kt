@@ -157,7 +157,8 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         for (i in frames.indices) {
             val expP = frames[i].exposureTimeNs.toDouble() * frames[i].isoSensitivity.coerceAtLeast(1)
             if (expP < normalThreshold) continue // Never promote a -2.0 EV highlight frame to base reference!
-            val score = if (gyroSensor != null) shakeScoreAt(frames[i].timestampNs) else 0f
+            val focusPenalty = if (frames[i].afFocused) 0f else 100f
+            val score = focusPenalty + (if (gyroSensor != null) shakeScoreAt(frames[i].timestampNs) else 0f)
             if (score < bestScore) {
                 bestScore = score
                 bestIdx = i

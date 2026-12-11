@@ -23,7 +23,8 @@ class VideoRecorderEngine(private val context: Context) {
 
     private var recorder: MediaRecorder? = null
     private var tempFile: File? = null
-    private val timeFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+    private fun nowTag(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private fun safeTag(raw: String): String = raw.replace(Regex("""[^A-Za-z0-9_\-]"""), "_").take(20).ifEmpty { "VID" }
 
     private data class VideoSpec(
         val w: Int,
@@ -36,7 +37,7 @@ class VideoRecorderEngine(private val context: Context) {
 
     fun start(withAudio: Boolean, styleTag: String): StartedRecording {
         stopAndDiscard()
-        val file = File(context.cacheDir, "HNCS_VID_${styleTag}_${timeFmt.format(Date())}.mp4")
+        val file = File(context.cacheDir, "HNCS_VID_${safeTag(styleTag)}_${nowTag()}.mp4")
         tempFile = file
 
         val specs = listOf(

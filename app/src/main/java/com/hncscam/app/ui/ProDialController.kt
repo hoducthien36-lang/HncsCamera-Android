@@ -223,7 +223,7 @@ class ProDialController(
                 appendLine("已探测镜头 (${lenses.size} 颗)：")
                 for (l in lenses) {
                     val bind = if (l.physicalCameraId != null) "物理直连:${l.physicalCameraId}" else "独立ID:${l.openCameraId}"
-                    appendLine("• ${l.role.label} [$bind] ${l.eq35mm}mm f/${String.format(Locale.US, "%.1f", l.aperture)} · ${l.fullSensorMp}MP")
+                    appendLine("• ${l.displayTitle} [$bind] ${l.eq35mm}mm f/${String.format(Locale.US, "%.1f", l.aperture)} · ${l.fullSensorMp}MP")
                     appendLine("  ISO ${l.isoRange.lower}-${l.isoRange.upper} | RAW:${if (l.supportsRaw) "是" else "否"} | OIS:${if (l.supportsOis) "是" else "否"} | HLG10:${if (l.supportsHlg10) "是" else "否"} | 混合AE:${if (l.supportsHybridAe) "是" else "否"} | 夜视:${if (l.supportsLowLightBoost) "是" else "否"}")
                 }
             }.trim()

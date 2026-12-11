@@ -1,43 +1,41 @@
 package com.hncscam.app
 
 import android.annotation.SuppressLint
-import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.view.MotionEvent
 import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import com.hncscam.app.ai.LiteRtNpuEngine
 import com.hncscam.app.ai.NpuResidualMap
-import com.hncscam.app.ai.RefocusSessionCache
 import com.hncscam.app.gl.OffscreenGpuDeveloper
 import com.hncscam.app.nativecore.HncsNativeCore
+import com.hncscam.app.storage.PhotoSessionCache
 import com.hncscam.app.storage.PhotoStorage
+import java.io.ByteArrayInputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/**
- * PS / Adobe Camera Raw "Enhance" Studio:
- *  - Rust blind radial Lateral Chromatic Aberration estimation + GPU sub-pixel alignment & defringing
- *  - Hexagon NPU AI Denoise (0..100 slider: 100% chroma clean + controllable luma smoothness)
- *  - Hexagon NPU 2x Non-Generative Super-Resolution (Conv2D + DepthToSpace(2), 4x total pixels)
- *  - Interactive 200% Detail Loupe + Drag-to-Pan + Press-and-Hold Original Comparison!
- */
 class EnhanceStudioActivity : AppCompatActivity() {
 
     private lateinit var ivPreview: ImageView
     private lateinit var tvBadge: TextView
     private lateinit var btnToggle200: TextView
     private lateinit var btnBack: TextView
-    private lateinit var btnJumpRefocus: TextView
+    private lateinit var btnPickPhoto: TextView
     private lateinit var btnSave: TextView
     private lateinit var tvTelemetry: TextView
     private lateinit var tvDenoiseLabel: TextView
@@ -48,8 +46,9 @@ class EnhanceStudioActivity : AppCompatActivity() {
     private lateinit var seekDetail: SeekBar
     private lateinit var btnToggleSr2x: TextView
 
-    private lateinit var fullPhoto: Bitmap
-    private lateinit var previewBase: Bitmap
+    private var fullPhoto: Bitmap? = null
+    private var ownsFullPhoto = false
+    private var previewBase: Bitmap? = null
     private var previewSr2x: Bitmap? = null
     private var currentPreviewBmp: Bitmap? = null
 
@@ -58,14 +57,14 @@ class EnhanceStudioActivity : AppCompatActivity() {
     private lateinit var workerThread: HandlerThread
     private lateinit var workerHandler: Handler
 
-    private var npuResidual: NpuResidualMap? = null
-    private var caRadialRB = floatArrayOf(0f, 0f)
+    @Volatile private var npuResidual: NpuResidualMap? = null
+    @Volatile private var caRadialRB = floatArrayOf(0f, 0f)
+    @Volatile private var activeStyleTag = "HNCS"
     private var denoiseAmount = 0.55f
     private var caAmount = 0.85f
     private var detailBoost = 0.12f
     private var sr2xEnabled = false
 
-    // Interactive 200% Loupe & Before/After state
     private var isZoomed200 = false
     private var showingOriginal = false
     private var panX = 0f
@@ -74,29 +73,22 @@ class EnhanceStudioActivity : AppCompatActivity() {
     private var lastTouchY = 0f
     private var downX = 0f
     private var downY = 0f
-    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val uiHandler = Handler(Looper.getMainLooper())
     private val longPressCompare = Runnable {
         showingOriginal = true
         updateDisplayedBitmap()
     }
 
+    private val pickPhotoLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) {
+            if (fullPhoto == null) finish()
+            return@registerForActivityResult
+        }
+        loadPhotoFromGallery(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val photo = RefocusSessionCache.latestPhoto
-        if (photo == null || photo.isRecycled) {
-            Toast.makeText(this, "请先拍一张照片再进入 PS 增强暗房", Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
-        fullPhoto = photo
-        val scale = (1080f / maxOf(fullPhoto.width, fullPhoto.height)).coerceAtMost(1f)
-        previewBase = Bitmap.createScaledBitmap(
-            fullPhoto,
-            (fullPhoto.width * scale).toInt().coerceAtLeast(128),
-            (fullPhoto.height * scale).toInt().coerceAtLeast(128),
-            true
-        )
-
         setContentView(R.layout.activity_enhance)
         bindViews()
 
@@ -105,11 +97,15 @@ class EnhanceStudioActivity : AppCompatActivity() {
         workerHandler = Handler(workerThread.looper)
 
         setupControls()
-        ivPreview.post {
-            ivPreview.setImageBitmap(previewBase)
-            applyImageMatrix(previewBase)
+
+        val cached = PhotoSessionCache.obtainOwnedCopy()
+        if (cached != null) {
+            activeStyleTag = cached.second
+            attachSourceBitmap(cached.first, ownsBitmap = true)
+        } else {
+            tvTelemetry.text = "请从相册选择一张照片进行 PS 光学增强..."
+            pickPhotoLauncher.launch(arrayOf("image/*"))
         }
-        runInitialRustAndNpuAnalysis()
     }
 
     private fun bindViews() {
@@ -117,7 +113,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
         tvBadge = findViewById(R.id.tvEnhanceBadge)
         btnToggle200 = findViewById(R.id.btnToggle200Zoom)
         btnBack = findViewById(R.id.btnEnhanceBack)
-        btnJumpRefocus = findViewById(R.id.btnJumpRefocus)
+        btnPickPhoto = findViewById(R.id.btnPickGalleryPhoto)
         btnSave = findViewById(R.id.btnEnhanceSave)
         tvTelemetry = findViewById(R.id.tvEnhanceTelemetry)
         tvDenoiseLabel = findViewById(R.id.tvDenoiseLabel)
@@ -129,32 +125,104 @@ class EnhanceStudioActivity : AppCompatActivity() {
         btnToggleSr2x = findViewById(R.id.btnToggleSr2x)
     }
 
-    private fun runInitialRustAndNpuAnalysis() {
+    private fun loadPhotoFromGallery(uri: Uri) {
+        tvTelemetry.text = "正在载入相册照片..."
         workerHandler.post {
-            // 1. Rust Blind Radial Lateral CA Estimation (~1.2ms!)
-            val caScale = (240f / maxOf(previewBase.width, previewBase.height)).coerceAtMost(1f)
-            val cw = (previewBase.width * caScale).toInt().coerceAtLeast(48)
-            val ch = (previewBase.height * caScale).toInt().coerceAtLeast(48)
-            val caBmp = Bitmap.createScaledBitmap(previewBase, cw, ch, true)
+            runCatching {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("无法读取照片")
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val maxEdge = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+                val sample = (maxEdge / 3200).coerceAtLeast(1)
+                var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?: error("无法解码图片")
+                val rot = runCatching { ExifInterface(ByteArrayInputStream(bytes)).rotationDegrees }.getOrDefault(0)
+                if (rot != 0) {
+                    val m = Matrix().apply { postRotate(rot.toFloat()) }
+                    val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    bmp.recycle()
+                    bmp = rotated
+                }
+                bmp
+            }.onSuccess { loaded ->
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) { loaded.recycle(); return@runOnUiThread }
+                    attachSourceBitmap(loaded, ownsBitmap = true)
+                }
+            }.onFailure { e ->
+                runOnUiThread { Toast.makeText(this, "载入失败: ${e.message}", Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun attachSourceBitmap(src: Bitmap, ownsBitmap: Boolean) {
+        workerHandler.removeCallbacksAndMessages(null)
+        val oldFull = if (ownsFullPhoto) fullPhoto else null
+        val oldPrev = previewBase
+        val oldSr = previewSr2x
+        val oldCur = currentPreviewBmp
+
+        fullPhoto = src
+        ownsFullPhoto = ownsBitmap
+        sr2xEnabled = false
+        previewSr2x = null
+        currentPreviewBmp = null
+        npuResidual = null
+        caRadialRB = floatArrayOf(0f, 0f)
+        panX = 0f; panY = 0f
+        refreshSrButton()
+
+        val scale = (1080f / maxOf(src.width, src.height)).coerceAtMost(1f)
+        val pBase = Bitmap.createScaledBitmap(
+            src,
+            (src.width * scale).toInt().coerceAtLeast(128),
+            (src.height * scale).toInt().coerceAtLeast(128),
+            true
+        )
+        previewBase = pBase
+
+        ivPreview.post {
+            ivPreview.setImageBitmap(pBase)
+            applyImageMatrix(pBase)
+        }
+
+        workerHandler.post {
+            if (oldFull != null && oldFull !== src && !oldFull.isRecycled) oldFull.recycle()
+            if (oldPrev != null && oldPrev !== pBase && !oldPrev.isRecycled) oldPrev.recycle()
+            if (oldSr != null && !oldSr.isRecycled) oldSr.recycle()
+            if (oldCur != null && !oldCur.isRecycled) oldCur.recycle()
+        }
+
+        runInitialRustAndNpuAnalysis(pBase)
+    }
+
+    private fun runInitialRustAndNpuAnalysis(pBase: Bitmap) {
+        tvTelemetry.text = "正在运行 Rust 径向色差检测 + Hexagon NPU 降噪分析..."
+        workerHandler.post {
+            if (pBase.isRecycled) return@post
+            val caScale = (240f / maxOf(pBase.width, pBase.height)).coerceAtMost(1f)
+            val cw = (pBase.width * caScale).toInt().coerceAtLeast(48)
+            val ch = (pBase.height * caScale).toInt().coerceAtLeast(48)
+            val caBmp = Bitmap.createScaledBitmap(pBase, cw, ch, true)
             val caPx = IntArray(cw * ch)
             caBmp.getPixels(caPx, 0, cw, 0, 0, cw, ch)
-            if (caBmp !== previewBase) caBmp.recycle()
+            if (caBmp !== pBase) caBmp.recycle()
 
             val estCa = if (HncsNativeCore.isLoaded) {
                 HncsNativeCore.nativeEstimateRadialCaArgb(caPx, cw, ch) ?: floatArrayOf(0f, 0f)
             } else floatArrayOf(0f, 0f)
             caRadialRB = estCa
 
-            // 2. Hexagon NPU FFDNet Denoise Residual (~50ms on SM8850!)
-            val res = npuEngine.computeDenoiseResidual(previewBase, 0.042f)
+            val res = npuEngine.computeDenoiseResidual(pBase, 0.042f)
             npuResidual = res
 
             val backend = res?.backendName ?: "GPU"
             val caNote = if (abs(estCa[0]) > 1e-4f || abs(estCa[1]) > 1e-4f) {
                 String.format(Locale.US, "Rust径向色差 R%+.2f%% B%+.2f%%", estCa[0] * 100f, estCa[1] * 100f)
-            } else "镜头边角纯净 · 紫/绿去边待命"
+            } else "边角纯净 · 紫/绿去边待命"
 
             runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
                 tvTelemetry.text = "$backend 神经降噪就绪 · $caNote"
                 schedulePreviewRender()
             }
@@ -164,15 +232,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupControls() {
         btnBack.setOnClickListener { finish() }
-
-        btnJumpRefocus.setOnClickListener {
-            if (RefocusSessionCache.latestDepth != null) {
-                runCatching { startActivity(Intent(this, RefocusStudioActivity::class.java)) }
-                finish()
-            } else {
-                Toast.makeText(this, "当前照片无 3D 深度图", Toast.LENGTH_SHORT).show()
-            }
-        }
+        btnPickPhoto.setOnClickListener { pickPhotoLauncher.launch(arrayOf("image/*")) }
 
         btnToggle200.setOnClickListener {
             isZoomed200 = !isZoomed200
@@ -189,8 +249,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
                     uiHandler.postDelayed(longPressCompare, 180L)
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dist = abs(ev.x - downX) + abs(ev.y - downY)
-                    if (dist > 14f) uiHandler.removeCallbacks(longPressCompare)
+                    if (abs(ev.x - downX) + abs(ev.y - downY) > 14f) uiHandler.removeCallbacks(longPressCompare)
                     if (isZoomed200 && !showingOriginal) {
                         panX += (ev.x - lastTouchX)
                         panY += (ev.y - lastTouchY)
@@ -200,10 +259,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     uiHandler.removeCallbacks(longPressCompare)
-                    if (showingOriginal) {
-                        showingOriginal = false
-                        updateDisplayedBitmap()
-                    }
+                    if (showingOriginal) { showingOriginal = false; updateDisplayedBitmap() }
                 }
             }
             true
@@ -211,9 +267,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
 
         seekDenoise.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                denoiseAmount = p / 100f
-                tvDenoiseLabel.text = "AI 降噪 $p"
-                schedulePreviewRender()
+                denoiseAmount = p / 100f; tvDenoiseLabel.text = "AI 降噪 $p"; schedulePreviewRender()
             }
             override fun onStartTrackingTouch(sb: SeekBar?) {}
             override fun onStopTrackingTouch(sb: SeekBar?) {}
@@ -221,9 +275,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
 
         seekCa.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                caAmount = p / 100f
-                tvCaLabel.text = "消色差 $p"
-                schedulePreviewRender()
+                caAmount = p / 100f; tvCaLabel.text = "消色差 $p"; schedulePreviewRender()
             }
             override fun onStartTrackingTouch(sb: SeekBar?) {}
             override fun onStopTrackingTouch(sb: SeekBar?) {}
@@ -231,31 +283,31 @@ class EnhanceStudioActivity : AppCompatActivity() {
 
         seekDetail.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                detailBoost = (p / 100f) * 0.35f
-                tvDetailLabel.text = "原始细节 $p"
-                schedulePreviewRender()
+                detailBoost = (p / 100f) * 0.35f; tvDetailLabel.text = "原始细节 $p"; schedulePreviewRender()
             }
             override fun onStartTrackingTouch(sb: SeekBar?) {}
             override fun onStopTrackingTouch(sb: SeekBar?) {}
         })
 
         btnToggleSr2x.setOnClickListener {
+            val pBase = previewBase ?: return@setOnClickListener
+            val fPhoto = fullPhoto ?: return@setOnClickListener
             sr2xEnabled = !sr2xEnabled
             refreshSrButton()
             if (sr2xEnabled && previewSr2x == null) {
                 tvTelemetry.text = "正在调用 Hexagon NPU 运行 2× 非生成式超分辨率..."
                 workerHandler.post {
-                    val res = npuEngine.upscale2xSuperRes(previewBase, maxOutEdge = 2160)
+                    val res = npuEngine.upscale2xSuperRes(pBase, maxOutEdge = 2160)
                     previewSr2x = res?.first
                     runOnUiThread {
+                        if (isDestroyed || isFinishing) return@runOnUiThread
                         if (res != null) {
-                            tvTelemetry.text = "${res.second} 2× 超分就绪 (${fullPhoto.width * 2}×${fullPhoto.height * 2} 导出)"
+                            tvTelemetry.text = "${res.second} 2× 超分就绪 (${fPhoto.width * 2}×${fPhoto.height * 2} 导出)"
                             isZoomed200 = true
                             btnToggle200.text = "1× 全图"
                             schedulePreviewRender()
                         } else {
-                            sr2xEnabled = false
-                            refreshSrButton()
+                            sr2xEnabled = false; refreshSrButton()
                             Toast.makeText(this, "NPU 2× 超分初始化失败", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -266,28 +318,28 @@ class EnhanceStudioActivity : AppCompatActivity() {
         }
 
         btnSave.setOnClickListener {
+            val fPhoto = fullPhoto ?: run {
+                Toast.makeText(this, "请先选择一张照片", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             btnSave.isEnabled = false
             btnSave.text = "导出中..."
             val dAmt = denoiseAmount; val cAmt = caAmount; val dBoost = detailBoost
-            val wantSr = sr2xEnabled; val ca = caRadialRB.copyOf()
+            val wantSr = sr2xEnabled
 
             workerHandler.post {
+                // Read caRadialRB & npuResidual on workerHandler so initial analysis is guaranteed complete!
+                val ca = caRadialRB.copyOf()
                 runCatching {
-                    // Step 1: Apply full-res PS Enhance (Radial CA + Defringe + NPU Denoise + Raw Details)
-                    var out = gpu.renderPsEnhance(fullPhoto, npuResidual, ca, cAmt, dAmt, dBoost)
+                    var out = gpu.renderPsEnhance(fPhoto, npuResidual, ca, cAmt, dAmt, dBoost)
                     var srTag = ""
-                    // Step 2: Optional 2x NPU Restoration Super-Resolution (quadruples pixel count!)
                     if (wantSr) {
                         runOnUiThread { tvTelemetry.text = "正在导出满像素 NPU 2× 超分成片..." }
                         val srRes = npuEngine.upscale2xSuperRes(out, maxOutEdge = 6400)
-                        if (srRes != null) {
-                            out.recycle()
-                            out = srRes.first
-                            srTag = "_SR2X"
-                        }
+                        if (srRes != null) { out.recycle(); out = srRes.first; srTag = "_SR2X" }
                     }
                     val mp = ((out.width.toLong() * out.height.toLong()) / 1_000_000.0).roundToInt()
-                    PhotoStorage.saveJpegToGallery(this, out, 0, "${RefocusSessionCache.latestStyleTag}_PS$srTag")
+                    PhotoStorage.saveJpegToGallery(this, out, 0, "${activeStyleTag}_PS$srTag")
                     out.recycle()
                     Pair(mp, srTag.isNotEmpty())
                 }.onSuccess { (mp, didSr) ->
@@ -298,8 +350,7 @@ class EnhanceStudioActivity : AppCompatActivity() {
                     }
                 }.onFailure { e ->
                     runOnUiThread {
-                        btnSave.isEnabled = true
-                        btnSave.text = "导出"
+                        btnSave.isEnabled = true; btnSave.text = "导出"
                         Toast.makeText(this, "导出失败: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -314,7 +365,9 @@ class EnhanceStudioActivity : AppCompatActivity() {
     }
 
     private val renderRunnable = Runnable {
-        val src = if (sr2xEnabled && previewSr2x != null) previewSr2x!! else previewBase
+        val base = previewBase ?: return@Runnable
+        val src = if (sr2xEnabled && previewSr2x != null) previewSr2x!! else base
+        if (src.isRecycled) return@Runnable
         val bmp = runCatching {
             gpu.renderPsEnhance(src, npuResidual, caRadialRB, caAmount, denoiseAmount, detailBoost)
         }.getOrNull() ?: return@Runnable
@@ -333,7 +386,9 @@ class EnhanceStudioActivity : AppCompatActivity() {
     }
 
     private fun updateDisplayedBitmap() {
-        val bmp = if (showingOriginal) previewBase else (currentPreviewBmp ?: previewBase)
+        val base = previewBase ?: return
+        val bmp = if (showingOriginal) base else (currentPreviewBmp ?: base)
+        if (bmp.isRecycled) return
         tvBadge.text = when {
             showingOriginal -> "原图 (Before)"
             sr2xEnabled -> "2×超分增强后 · 长按对比原图"
@@ -344,38 +399,33 @@ class EnhanceStudioActivity : AppCompatActivity() {
     }
 
     private fun applyImageMatrix(bmp: Bitmap) {
-        val vw = ivPreview.width.toFloat()
-        val vh = ivPreview.height.toFloat()
+        val vw = ivPreview.width.toFloat(); val vh = ivPreview.height.toFloat()
         if (vw <= 1f || vh <= 1f) return
-        val bw = bmp.width.toFloat()
-        val bh = bmp.height.toFloat()
-
+        val bw = bmp.width.toFloat(); val bh = bmp.height.toFloat()
         val fitScale = minOf(vw / bw, vh / bh)
         val totalScale = if (isZoomed200) fitScale * 2.6f else fitScale
-        val scaledW = bw * totalScale
-        val scaledH = bh * totalScale
-
+        val scaledW = bw * totalScale; val scaledH = bh * totalScale
         val maxPanX = ((scaledW - vw) * 0.5f).coerceAtLeast(0f)
         val maxPanY = ((scaledH - vh) * 0.5f).coerceAtLeast(0f)
         panX = panX.coerceIn(-maxPanX, maxPanX)
         panY = panY.coerceIn(-maxPanY, maxPanY)
-
-        val m = Matrix().apply {
+        ivPreview.imageMatrix = Matrix().apply {
             postScale(totalScale, totalScale)
             postTranslate((vw - scaledW) * 0.5f + panX, (vh - scaledH) * 0.5f + panY)
         }
-        ivPreview.imageMatrix = m
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
         workerHandler.removeCallbacksAndMessages(null)
-        val baseCopy = if (::previewBase.isInitialized) previewBase else null
+        val fullCopy = if (ownsFullPhoto) fullPhoto else null
+        val baseCopy = previewBase
         val srCopy = previewSr2x
-        previewSr2x = null
+        previewBase = null; previewSr2x = null
         workerHandler.post {
             gpu.release()
             npuEngine.release()
+            if (fullCopy != null && !fullCopy.isRecycled) fullCopy.recycle()
             if (baseCopy != null && !baseCopy.isRecycled) baseCopy.recycle()
             if (srCopy != null && !srCopy.isRecycled) srCopy.recycle()
         }

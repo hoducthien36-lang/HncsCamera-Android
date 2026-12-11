@@ -36,7 +36,7 @@ class TenBitHlgVideoEncoder(private val context: Context) {
 
     private var videoDrainThread: Thread? = null
     private var audioThread: Thread? = null
-    private val timeFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+    private fun nowTag(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     companion object {
         fun isApvHardwareEncoderAvailable(): Boolean {
@@ -53,7 +53,7 @@ class TenBitHlgVideoEncoder(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun start(withAudio: Boolean, rotationHintDeg: Int, preferApv: Boolean = false): StartedRecording {
         stopAndDiscard()
-        val file = File(context.cacheDir, "HNCS_${if (preferApv) "APV" else "HLG10"}_${timeFmt.format(Date())}.mp4")
+        val file = File(context.cacheDir, "HNCS_${if (preferApv) "APV" else "HLG10"}_${nowTag()}.mp4")
         outFile = file
         hasAudio = withAudio
         muxerStarted = false

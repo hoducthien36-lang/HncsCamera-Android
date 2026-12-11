@@ -1,7 +1,13 @@
 //! PS/ACR-Grade Blind Radial Lateral Chromatic Aberration Estimator.
-//! Uses normalized 1D radial Lucas-Kanade Gauss-Newton alignment on outer-ring high-contrast
-//! edges to solve exact `(k_r, k_b)` where warping `pos' = center + (pos - center)*(1 + k * r^2)`
-//! pulls Red and Blue physically back onto Green — restoring corner sharpness with zero false shifts.
+//! Uses L2-normalized 1D radial first-derivative Lucas-Kanade Gauss-Newton alignment on
+//! outer-ring edges to solve `(k_r, k_b)` where warping `pos' = center + (pos - center)*(1 + k * r^2)`
+//! aligns Red and Blue physically back onto Green.
+//!
+//! Why normalized first-derivative (`C'/||C'||` vs `G'/||G'||`) instead of demeaned intensity?
+//! - Demeaning raw intensity cancels the O(delta) translation signal on monotonic edges.
+//! - Un-demeaned raw intensity (`G - C`) leaks affine color tints (`C = a*G + b`) into fake radial CA.
+//! - Taking the radial derivative cancels additive offset `b`, L2-normalizing cancels gain `a`,
+//!   and the shift signal `delta * G''(t)` is odd (zero-mean), preserving 100% of O(delta)!
 
 #[inline(always)]
 fn sample_bilinear(ch: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
@@ -85,7 +91,7 @@ fn solve_radial_ca_channels(r: &[f32], g: &[f32], b: &[f32], w: usize, h: usize)
 
     let solve_one = |ch: &[f32]| -> f32 {
         let mut k = 0.0f32;
-        let offsets = [-2.0f32, -1.0, 0.0, 1.0, 2.0];
+        let offsets = [-3.0f32, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
         for _ in 0..6 {
             let mut num = 0.0f64;
             let mut den = 0.0f64;
@@ -93,62 +99,70 @@ fn solve_radial_ca_channels(r: &[f32], g: &[f32], b: &[f32], w: usize, h: usize)
                 let sx = e.x + k * e.r2 * e.dx;
                 let sy = e.y + k * e.r2 * e.dy;
 
-                let mut gp = [0.0f32; 5];
-                let mut cp = [0.0f32; 5];
-                // Keep the raw samples: the mean-subtracted copies below are used to build the
-                // normalized derivative template, but the residual must be measured on raw values.
-                // A pure radial shift shows up almost entirely as a window-mean difference, so
-                // subtracting the mean would cancel the first-order signal and leave only O(dk^2).
-                let mut gp_raw = [0.0f32; 5];
-                let mut cp_raw = [0.0f32; 5];
-                let (mut g_mean, mut c_mean) = (0.0f32, 0.0f32);
+                let mut gp = [0.0f32; 7];
+                let mut cp = [0.0f32; 7];
+                let (mut g_min, mut g_max) = (1.0f32, 0.0f32);
+                let (mut c_min, mut c_max) = (1.0f32, 0.0f32);
                 for (i, &t) in offsets.iter().enumerate() {
-                    gp[i] = sample_bilinear(g, w, h, e.x + t * e.rx, e.y + t * e.ry);
-                    cp[i] = sample_bilinear(ch, w, h, sx + t * e.rx, sy + t * e.ry);
-                    gp_raw[i] = gp[i];
-                    cp_raw[i] = cp[i];
-                    g_mean += gp[i];
-                    c_mean += cp[i];
+                    let gv = sample_bilinear(g, w, h, e.x + t * e.rx, e.y + t * e.ry);
+                    let cv = sample_bilinear(ch, w, h, sx + t * e.rx, sy + t * e.ry);
+                    gp[i] = gv;
+                    cp[i] = cv;
+                    g_min = g_min.min(gv);
+                    g_max = g_max.max(gv);
+                    c_min = c_min.min(cv);
+                    c_max = c_max.max(cv);
                 }
-                g_mean *= 0.2;
-                c_mean *= 0.2;
-
-                let (mut g_var, mut c_var) = (0.0f32, 0.0f32);
-                for i in 0..5 {
-                    gp[i] -= g_mean;
-                    cp[i] -= c_mean;
-                    g_var += gp[i] * gp[i];
-                    c_var += cp[i] * cp[i];
-                }
-                let inv_g = 1.0 / ((g_var * 0.2).sqrt() + 1e-5);
-                let inv_c = 1.0 / ((c_var * 0.2).sqrt() + 1e-5);
-                // Scale factor back from normalized units to raw intensity units, so the
-                // Jacobian built from the normalized template matches the raw residual.
-                let c_scale_raw = (c_var * 0.2).sqrt() + 1e-5;
-                for i in 0..5 {
-                    gp[i] *= inv_g;
-                    cp[i] *= inv_c;
+                // Skip clipped highlights or crushed blacks (channel clipping shifts apparent edge!)
+                if g_max > 0.96 || c_max > 0.96 || g_min < 0.02 || c_min < 0.02 {
+                    continue;
                 }
 
-                let dc = [
-                    cp[1] - cp[0],
-                    0.5 * (cp[2] - cp[0]),
-                    0.5 * (cp[3] - cp[1]),
-                    0.5 * (cp[4] - cp[2]),
-                    cp[4] - cp[3],
+                // Central radial first derivatives over inner 5 points t in {-2, -1, 0, +1, +2}
+                let mut dg = [0.0f32; 5];
+                let mut dc = [0.0f32; 5];
+                let mut dot_polarity = 0.0f32;
+                let (mut g_sq, mut c_sq) = (0.0f32, 0.0f32);
+                for i in 0..5 {
+                    let gi = 0.5 * (gp[i + 2] - gp[i]);
+                    let ci = 0.5 * (cp[i + 2] - cp[i]);
+                    dg[i] = gi;
+                    dc[i] = ci;
+                    dot_polarity += gi * ci;
+                    g_sq += gi * gi;
+                    c_sq += ci * ci;
+                }
+                if dot_polarity <= 0.0 {
+                    continue;
+                }
+
+                // L2-normalize first derivatives -> invariant to both additive offset b and tint gain a
+                let inv_g = 1.0 / ((g_sq * 0.2).sqrt() + 1e-5);
+                let inv_c = 1.0 / ((c_sq * 0.2).sqrt() + 1e-5);
+                for i in 0..5 {
+                    dg[i] *= inv_g;
+                    dc[i] *= inv_c;
+                }
+
+                let d2c = [
+                    dc[1] - dc[0],
+                    0.5 * (dc[2] - dc[0]),
+                    0.5 * (dc[3] - dc[1]),
+                    0.5 * (dc[4] - dc[2]),
+                    dc[4] - dc[3],
                 ];
                 let scale = e.r2 * e.r_px;
                 let mut res_sq = 0.0f32;
                 let mut dot_jr = 0.0f32;
                 let mut dot_jj = 0.0f32;
                 for i in 0..5 {
-                    let j = scale * dc[i] * c_scale_raw;
-                    let res = gp_raw[i] - cp_raw[i];
+                    let j = scale * d2c[i];
+                    let res = dg[i] - dc[i];
                     res_sq += res * res;
                     dot_jr += j * res;
                     dot_jj += j * j;
                 }
-                let weight = 1.0 / (1.0 + (res_sq * 0.2) * 8.0);
+                let weight = 1.0 / (1.0 + (res_sq * 0.2) * 6.0);
                 num += (weight * dot_jr) as f64;
                 den += (weight * dot_jj) as f64;
             }
@@ -211,16 +225,15 @@ mod tests {
         let cy = (h - 1) as f32 * 0.5;
         let inv_diag = 1.0 / (cx * cx + cy * cy).sqrt();
 
-        // Concentric crisp neutral rings -> pure radial edges at every azimuth!
         let mut clean = vec![0.0f32; w * h];
         for y in 0..h {
             for x in 0..w {
-                let rad = ((x as f32 - cx).hypot(y as f32 - cy)) * 0.28;
+                let rad = (x as f32 - cx).hypot(y as f32 - cy) * 0.28;
                 clean[y * w + x] = 0.5 + 0.42 * rad.sin().tanh();
             }
         }
 
-        // 1. Clean image -> must report ~0.0
+        // 1. Clean neutral image -> exact 0.0
         let clean_k = solve_radial_ca_channels(&clean, &clean, &clean, w, h);
         assert!(clean_k[0].abs() < 1e-3 && clean_k[1].abs() < 1e-3);
 
@@ -237,7 +250,29 @@ mod tests {
             }
         }
         let est = solve_radial_ca_channels(&r_ab, &clean, &b_ab, w, h);
-        assert!(est[0] > 0.003 && est[0] < 0.008, "Expected kR ~ +0.006, got {}", est[0]);
-        assert!(est[1] < -0.0025 && est[1] > -0.007, "Expected kB ~ -0.005, got {}", est[1]);
+        assert!((est[0] - 0.006).abs() < 0.0005, "Expected kR ~ +0.006, got {}", est[0]);
+        assert!((est[1] + 0.005).abs() < 0.0005, "Expected kB ~ -0.005, got {}", est[1]);
+    }
+
+    #[test]
+    fn test_affine_color_tint_produces_zero_false_ca() {
+        let (w, h) = (160usize, 160usize);
+        let cx = (w - 1) as f32 * 0.5;
+        let cy = (h - 1) as f32 * 0.5;
+
+        let mut g_ch = vec![0.0f32; w * h];
+        let mut r_ch = vec![0.0f32; w * h];
+        let mut b_ch = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let d = (x as f32 - cx).hypot(y as f32 - cy);
+                let g = 0.45 - 0.30 * ((d - 52.0) * 0.8).tanh();
+                g_ch[y * w + x] = g;
+                r_ch[y * w + x] = g * 1.18 + 0.04; // warm affine tint, ZERO geometric CA!
+                b_ch[y * w + x] = g * 0.82 - 0.02;
+            }
+        }
+        let k = solve_radial_ca_channels(&r_ch, &g_ch, &b_ch, w, h);
+        assert!(k[0].abs() < 1e-4 && k[1].abs() < 1e-4, "Warm tint must not trigger fake CA: {:?}", k);
     }
 }

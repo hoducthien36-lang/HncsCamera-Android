@@ -30,11 +30,6 @@
         </activity>
 
         <activity
-            android:name=".RefocusStudioActivity"
-            android:exported="false"
-            android:screenOrientation="portrait" />
-
-        <activity
             android:name=".EnhanceStudioActivity"
             android:exported="false"
             android:screenOrientation="portrait" />

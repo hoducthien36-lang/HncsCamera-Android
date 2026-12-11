@@ -42,14 +42,16 @@ object CameraMenuHelper {
         val d = context.resources.displayMetrics.density
         for (lens in lenses) {
             val selected = (lens == active)
+            val idTag = lens.physicalCameraId?.let { "P$it" } ?: "ID${lens.openCameraId}"
             val tags = buildString {
                 append("${lens.eq35mm}mm f/${String.format(Locale.US, "%.1f", lens.aperture)}")
                 append(" · ${lens.fullSensorMp}MP")
-                if (lens.supportsRaw) append(" · RAW")
+                if (lens.supportsRaw && lens.defaultZoom in 0.95f..1.15f) append(" · RAW")
+                append(" [$idTag]")
             }
             val tv = TextView(context).apply {
-                text = "${lens.role.label}  $tags"
-                textSize = 12.5f
+                text = "${lens.displayTitle}  $tags"
+                textSize = 12f
                 setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
                 setTextColor(ContextCompat.getColor(context, if (selected) R.color.accent_hasselblad else R.color.text_primary))
                 setBackgroundResource(if (selected) R.drawable.bg_pill_inactive else 0)

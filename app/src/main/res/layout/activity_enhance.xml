@@ -88,7 +88,7 @@
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/btnJumpRefocus"
+            android:id="@+id/btnPickGalleryPhoto"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="6dp"
@@ -97,7 +97,7 @@
             android:paddingTop="6dp"
             android:paddingEnd="9dp"
             android:paddingBottom="6dp"
-            android:text="3D重对焦"
+            android:text="选图"
             android:textColor="@color/text_secondary"
             android:textSize="11sp" />
 

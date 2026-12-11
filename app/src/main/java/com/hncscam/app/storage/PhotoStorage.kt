@@ -21,7 +21,6 @@ import java.util.Locale
 object PhotoStorage {
 
     private fun nowTag(): String = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-    // Raw string: the regex engine (not the Kotlin compiler) must see \- and \u4e00.
     private fun safeTag(raw: String): String =
         raw.replace(Regex("""[^A-Za-z0-9_\-\u4e00-\u9fa5]"""), "_").take(24).ifEmpty { "HNCS" }
 

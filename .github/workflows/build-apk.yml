@@ -51,12 +51,14 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Build Both APKs (Snapcam AUX-Unlock + Standard)
+        run: gradle assembleSnapcamDebug assembleStandardDebug --no-daemon --stacktrace
 
-      - name: Upload APK Artifact
+      - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: HncsCamera-Rust-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: HncsCamera-Rust-APKs
+          path: |
+            app/build/outputs/apk/snapcam/debug/app-snapcam-debug.apk
+            app/build/outputs/apk/standard/debug/app-standard-debug.apk
           if-no-files-found: error

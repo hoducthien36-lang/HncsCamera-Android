@@ -9,7 +9,7 @@ object HncsNativeCore {
 
     val isLoaded: Boolean = runCatching {
         System.loadLibrary("hncs_core")
-        nativeEngineVersion() >= 1120
+        nativeEngineVersion() >= 1310
     }.getOrDefault(false)
 
     @JvmStatic external fun nativeEngineVersion(): Int
@@ -43,19 +43,6 @@ object HncsNativeCore {
         outGainRgba: ByteBuffer
     ): FloatArray?
 
-    @JvmStatic external fun nativeEstimateDepth3d(
-        argbPixels: IntArray,
-        width: Int,
-        height: Int,
-        maskRgba: ByteBuffer?,
-        maskW: Int,
-        maskH: Int,
-        hasPortrait: Boolean,
-        focusX: Float,
-        focusY: Float,
-        outDepthRgba: ByteBuffer,
-        outDepthFloats: FloatArray
-    ): Float
 
     @JvmStatic external fun nativeCloneReferenceStyle(
         argbPixels: IntArray,

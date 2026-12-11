@@ -8,7 +8,6 @@ pub mod color_cloner;
 pub mod color_math;
 pub mod dcp_parser;
 pub mod dct_merge;
-pub mod depth3d;
 pub mod guided_hdr;
 pub mod mfsr_splat;
 
@@ -67,7 +66,7 @@ pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeEngi
     _env: JNIEnv,
     _cls: JClass,
 ) -> jint {
-    1120
+    1310
 }
 
 #[no_mangle]
@@ -142,30 +141,6 @@ pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeComp
     }
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeEstimateDepth3d<'local>(
-    mut env: JNIEnv<'local>, _cls: JClass<'local>,
-    argb_arr: JIntArray<'local>, width: jint, height: jint,
-    mask_buf: JByteBuffer<'local>, mask_w: jint, mask_h: jint, has_portrait: jboolean,
-    focus_x: jfloat, focus_y: jfloat,
-    out_rgba_buf: JByteBuffer<'local>, out_floats_arr: JFloatArray<'local>,
-) -> jfloat {
-    if width <= 0 || height <= 0 { return 0.3; }
-    let n = (width as usize) * (height as usize);
-    let (Some(pixels), Some((op, oc))) = (read_i32_vec(&env, &argb_arr, n), direct_buf_raw(&env, &out_rgba_buf)) else { return 0.3; };
-    let mask_raw = if has_portrait == JNI_TRUE { direct_buf_raw(&env, &mask_buf) } else { None };
-    let mut floats = vec![0.0f32; n];
-    let focus = catch_unwind(AssertUnwindSafe(|| unsafe {
-        depth3d::estimate_depth_3d(
-            &pixels, width as usize, height as usize,
-            mask_raw.map(|(p, c)| std::slice::from_raw_parts(p, c)),
-            mask_w.max(0) as usize, mask_h.max(0) as usize, has_portrait == JNI_TRUE,
-            focus_x, focus_y, std::slice::from_raw_parts_mut(op, oc), &mut floats,
-        )
-    })).unwrap_or(0.3);
-    let _ = env.set_float_array_region(&out_floats_arr, 0, &floats);
-    focus
-}
 
 #[no_mangle]
 pub extern "system" fn Java_com_hncscam_app_nativecore_HncsNativeCore_nativeCloneReferenceStyle<'local>(

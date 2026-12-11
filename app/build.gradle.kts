@@ -13,11 +13,25 @@ android {
         applicationId = "com.hncscam.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 20
-        versionName = "11.2.1-rust"
+        versionCode = 24
+        versionName = "13.1.0-rust"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    flavorDimensions += "pkg"
+    productFlavors {
+        create("snapcam") {
+            dimension = "pkg"
+            // Qualcomm/vivo/iQOO AUX-camera whitelist package ID (unlocks hidden physical UW/Tele sensors!)
+            applicationId = "org.codeaurora.snapcam"
+            versionNameSuffix = "-snapcam"
+        }
+        create("standard") {
+            dimension = "pkg"
+            applicationId = "com.hncscam.app"
         }
     }
 
@@ -58,9 +72,6 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
-
-    // Offline bundled neural portrait segmentation (no GMS required)
-    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     // Google LiteRT 2.3.2 + Adreno 840 GPU + Qualcomm Hexagon NPU Runtime (SM8850!)
     implementation("com.google.ai.edge.litert:litert:2.3.2")

@@ -2,12 +2,10 @@ package com.hncscam.app.ai
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.opengl.GLES30
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
 import com.google.ai.edge.litert.TensorBuffer
-import com.hncscam.app.gl.GlKit
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
@@ -22,14 +20,12 @@ data class NpuResidualMap(
 
 /**
  * Lightweight unified Google LiteRT 2.3.x Hexagon NPU / Adreno GPU engine.
- * Hosts both our trained 4-layer FFDNet neural RAW denoiser (`npu_denoiser.tflite`)
- * and our ICCV-2025-inspired 10K-param mixed-illuminant WB model (`npu_mixed_wb.tflite`).
+ * Hosts our trained 4-layer FFDNet neural denoiser (`npu_denoiser.tflite`)
+ * and pure-NPU 2x restoration super-resolution model (`npu_sr2x.tflite`).
  */
 class LiteRtNpuEngine(private val context: Context) {
 
     companion object {
-        const val WB_INPUT_SIZE = 64
-        private const val WB_OUT = 16
         private const val TILE = 128
         private const val OVERLAP = 16
         private const val STEP = TILE - OVERLAP * 2
@@ -55,10 +51,8 @@ class LiteRtNpuEngine(private val context: Context) {
 
     private var sharedEnv: Environment? = null
     private var denoiseRunner: LoadedRunner? = null
-    private var mixedWbRunner: LoadedRunner? = null
     private var sr2xRunner: LoadedRunner? = null
     private var denoiseTried = false
-    private var mixedWbTried = false
     private var sr2xTried = false
 
     private fun getOrCreateEnvironment(): Environment? {
@@ -106,11 +100,6 @@ class LiteRtNpuEngine(private val context: Context) {
         return denoiseRunner
     }
 
-    @Synchronized
-    private fun getMixedWb(): LoadedRunner? {
-        if (!mixedWbTried) { mixedWbTried = true; mixedWbRunner = loadModel("models/npu_mixed_wb.tflite") }
-        return mixedWbRunner
-    }
 
     @Synchronized
     private fun getSr2x(): LoadedRunner? {
@@ -240,44 +229,6 @@ class LiteRtNpuEngine(private val context: Context) {
         }
     }
 
-    /** Infers 16x16 zero-mean spatial (dLog2R, dLog2B) local illuminant map from 64x64 sRGB proxy (~1ms). */
-    @Synchronized
-    fun inferMixedWbTexture(proxy64Rgba: ByteBuffer): Int {
-        val runner = getMixedWb() ?: return 0
-        return runCatching {
-            val nIn = WB_INPUT_SIZE * WB_INPUT_SIZE
-            val input = FloatArray(nIn * 3)
-            proxy64Rgba.rewind()
-            var k = 0
-            for (i in 0 until nIn) {
-                input[k++] = (proxy64Rgba.get().toInt() and 0xFF) / 255f
-                input[k++] = (proxy64Rgba.get().toInt() and 0xFF) / 255f
-                input[k++] = (proxy64Rgba.get().toInt() and 0xFF) / 255f
-                proxy64Rgba.get()
-            }
-            val rawOut = runner.runFloat(input)
-            val nOut = WB_OUT * WB_OUT
-            var meanR = 0f; var meanB = 0f
-            for (i in 0 until nOut) { meanR += rawOut[i * 2]; meanB += rawOut[i * 2 + 1] }
-            meanR /= nOut; meanB /= nOut
-
-            val bytes = ByteBuffer.allocateDirect(nOut * 4).order(ByteOrder.nativeOrder())
-            for (i in 0 until nOut) {
-                val dr = ((rawOut[i * 2] - meanR) * 0.68f).coerceIn(-0.45f, 0.45f)
-                val db = ((rawOut[i * 2 + 1] - meanB) * 0.68f).coerceIn(-0.45f, 0.45f)
-                bytes.put(((dr + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte())
-                bytes.put(((db + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte())
-                bytes.put(128.toByte()); bytes.put(-1)
-            }
-            bytes.rewind()
-            val tex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
-            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, WB_OUT, WB_OUT, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, bytes)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-            tex
-        }.getOrDefault(0)
-    }
 
     /** Multi-scale tiled FFDNet neural residual in Anscombe space (~45-80ms on SM8850 Hexagon NPU). */
     @Synchronized
@@ -371,7 +322,6 @@ class LiteRtNpuEngine(private val context: Context) {
     @Synchronized
     fun release() {
         denoiseRunner?.close(); denoiseRunner = null; denoiseTried = false
-        mixedWbRunner?.close(); mixedWbRunner = null; mixedWbTried = false
         sr2xRunner?.close(); sr2xRunner = null; sr2xTried = false
         runCatching { sharedEnv?.close() }; sharedEnv = null
     }

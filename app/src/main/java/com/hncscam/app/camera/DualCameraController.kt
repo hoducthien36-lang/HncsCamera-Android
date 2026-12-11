@@ -36,7 +36,8 @@ class RawFrameSnapshot(
     val zoomRatio: Float,
     val isFullMaxRes: Boolean,
     val exposureTimeNs: Long,
-    val isoSensitivity: Int
+    val isoSensitivity: Int,
+    val afFocused: Boolean
 ) {
     companion object {
         fun copyFromImage(
@@ -52,8 +53,11 @@ class RawFrameSnapshot(
             val src = plane.buffer
             val rowBytes = w * 2
             val dst = ByteBuffer.allocateDirect(rowBytes * h).order(ByteOrder.nativeOrder())
-            if (plane.rowStride == rowBytes) {
-                src.rewind(); dst.put(src)
+            val totalBytes = rowBytes * h
+            if (plane.rowStride == rowBytes && src.capacity() >= totalBytes) {
+                src.position(0)
+                src.limit(totalBytes)
+                dst.put(src)
             } else {
                 val row = ByteArray(rowBytes)
                 for (y in 0 until h) {
@@ -65,7 +69,12 @@ class RawFrameSnapshot(
             dst.position(0)
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 200
-            return RawFrameSnapshot(dst, w, h, image.timestamp, result, chars, isFront, zoomRatio, isFullMaxRes, expNs, iso)
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            val focused = (afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                afState == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
+                afState == null)
+            return RawFrameSnapshot(dst, w, h, image.timestamp, result, chars, isFront, zoomRatio, isFullMaxRes, expNs, iso, focused)
         }
     }
 }
@@ -95,6 +104,7 @@ class DualCameraController(
 
     private var usingRawMode = false
     private var usingPhysicalBinding = false
+    private var activeOpenId: String = "0"
     private var usingMaxRes50Mp = false
     private var zslStreamActive = false
     private var hlg10SessionActive = false
@@ -125,6 +135,10 @@ class DualCameraController(
     @Volatile private var manualTint = 0
     @Volatile private var manualFocusEnabled = false
     @Volatile private var manualFocusDiopters = 0.0f
+    @Volatile private var userTapAfRect: MeteringRectangle? = null
+    @Volatile private var userTapAeRect: MeteringRectangle? = null
+    @Volatile private var activeMinZoom = 1.0f
+    @Volatile private var activeMaxZoom = 10.0f
     @Volatile private var lowLightBoostEnabled = false
     @Volatile private var lastLlbActive = false
     @Volatile private var lastAutoExposureNs = 0L
@@ -147,6 +161,8 @@ class DualCameraController(
         activeSurfaceTexture = surfaceTexture
         zoomRatio = lens.defaultZoom.coerceIn(lens.minZoom, lens.maxZoom)
         manualFocusEnabled = false
+        userTapAfRect = null
+        userTapAeRect = null
         backgroundHandler.post {
             val allowRaw = hlg10VideoSurface == null && lens.supportsRaw
             val wantMaxRes = hlg10VideoSurface == null && enableFullRes && lens.hasDistinctFullResMode
@@ -193,16 +209,29 @@ class DualCameraController(
         allowZsl: Boolean,
         allowMaxRes: Boolean,
         tryPhysicalBind: Boolean,
-        hlg10Surface: Surface?
+        hlg10Surface: Surface?,
+        overrideOpenId: String? = null
     ) {
         closeInternal()
         val token = ++openToken
         activeLens = lens
         hlgRecordSurface = hlg10Surface
-        usingPhysicalBinding = (tryPhysicalBind && lens.physicalCameraId != null)
+        val targetOpenId = overrideOpenId ?: lens.openCameraId
+        activeOpenId = targetOpenId
+        usingPhysicalBinding = (overrideOpenId == null && tryPhysicalBind && lens.physicalCameraId != null)
 
-        // CRITICAL: Read THIS exact physical sensor's CameraCharacteristics (ForwardMatrix, CFA, ISO, Focus!)
-        val chars = cameraManager.getCameraCharacteristics(lens.characteristicsId).also { activeChars = it }
+        // Read the exact characteristics matching the active camera (physical sub-sensor OR logical fallback parent!)
+        val charId = if (usingPhysicalBinding) lens.characteristicsId else targetOpenId
+        val chars = cameraManager.getCameraCharacteristics(charId).also { activeChars = it }
+        val (curMinZ, curMaxZ) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                ?.let { it.lower.coerceIn(0.4f, 1.0f) to it.upper.coerceIn(1.0f, 30.0f) }
+                ?: (1.0f to (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f).coerceIn(1f, 30f))
+        } else {
+            1.0f to (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f).coerceIn(1f, 30f)
+        }
+        activeMinZoom = curMinZ; activeMaxZoom = curMaxZ
+        zoomRatio = zoomRatio.coerceIn(curMinZ, curMaxZ)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: return onError("无法读取相机流配置")
 
@@ -238,9 +267,10 @@ class DualCameraController(
                 val slots = if (usingMaxRes50Mp) 2 else 10
                 captureImageReader = ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, slots).apply {
                     setOnImageAvailableListener({ r ->
-                        val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
-                        if (!zslStreamActive && expectedBurstCount <= 0) { img.close(); return@setOnImageAvailableListener }
+                        val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                        if (!zslStreamActive && expectedBurstCount <= 0) { runCatching { img.close() }; return@setOnImageAvailableListener }
                         pendingImages[img.timestamp] = img
+                        evictStalePendingRaw()
                         tryMatchRaw(img.timestamp)
                     }, backgroundHandler)
                 }
@@ -256,7 +286,7 @@ class DualCameraController(
             }
             captureImageReader = ImageReader.newInstance(chosenJpeg.width, chosenJpeg.height, ImageFormat.JPEG, 2).apply {
                 setOnImageAvailableListener({ r ->
-                    val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
+                    val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
                     val buf = img.planes[0].buffer
                     val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
                     img.close()
@@ -265,8 +295,22 @@ class DualCameraController(
             }
         }
 
+        fun tryFallbackToLogicalParent(reason: String) {
+            val fbId = lens.fallbackLogicalId
+            if (fbId != null && fbId != targetOpenId && !lens.isFront) {
+                applyLogicalFallbackZoom(fbId, lens)
+                openLensInternal(
+                    lens, surfaceTexture,
+                    allowRaw = false, allowZsl = false, allowMaxRes = false,
+                    tryPhysicalBind = false, hlg10Surface = null, overrideOpenId = fbId
+                )
+            } else {
+                onError(reason)
+            }
+        }
+
         try {
-            cameraManager.openCamera(lens.openCameraId, object : CameraDevice.StateCallback() {
+            cameraManager.openCamera(targetOpenId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     if (token != openToken) { device.close(); return }
                     cameraDevice = device
@@ -277,12 +321,26 @@ class DualCameraController(
                 }
                 override fun onError(device: CameraDevice, error: Int) {
                     device.close(); if (cameraDevice == device) cameraDevice = null
-                    onError("相机打开失败 (错误码 $error)")
+                    if (token == openToken) tryFallbackToLogicalParent("相机打开失败 (错误码 $error)")
                 }
             }, backgroundHandler)
         } catch (e: Exception) {
-            onError("打开相机异常: ${e.message}")
+            tryFallbackToLogicalParent("打开相机异常: ${e.message}")
         }
+    }
+
+    private fun applyLogicalFallbackZoom(parentId: String, lens: CameraLensInfo) {
+        val parentRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { cameraManager.getCameraCharacteristics(parentId).get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) }.getOrNull()
+        } else null
+        val lo = parentRange?.lower ?: 0.5f
+        val hi = parentRange?.upper ?: 10.0f
+        val desired = when (lens.role) {
+            LensRole.TELEPHOTO -> (lens.eq35mm / 24f).coerceIn(2.0f, hi)
+            LensRole.ULTRA_WIDE -> lo.coerceIn(0.5f, 0.8f)
+            else -> lens.defaultZoom
+        }
+        zoomRatio = desired.coerceIn(lo, hi)
     }
 
     private fun createSession(
@@ -322,13 +380,7 @@ class DualCameraController(
                         openLensInternal(lens, surfaceTexture, allowRaw = false, allowZsl = false, allowMaxRes = false, tryPhysicalBind = usingPhysicalBinding, hlg10Surface = null)
                     }
                     usingPhysicalBinding -> {
-                        // Logical camera fallback: apply optical zoom factor so Tele/UW still switches to the intended focal length!
-                        val fallbackZoom = when (lens.role) {
-                            LensRole.TELEPHOTO -> (lens.eq35mm / 24f).coerceIn(1.5f, lens.maxZoom)
-                            LensRole.ULTRA_WIDE -> lens.minZoom.coerceIn(0.5f, 1.0f)
-                            else -> lens.defaultZoom
-                        }
-                        zoomRatio = fallbackZoom.coerceIn(lens.minZoom, lens.maxZoom)
+                        applyLogicalFallbackZoom(lens.openCameraId, lens)
                         openLensInternal(lens, surfaceTexture, allowRaw = false, allowZsl = false, allowMaxRes = false, tryPhysicalBind = false, hlg10Surface = null)
                     }
                     else -> onError("相机管线配置失败，请切换镜头")
@@ -368,7 +420,7 @@ class DualCameraController(
 
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-            if (zslStreamActive) {
+            if (zslStreamActive && expectedBurstCount == 0) {
                 result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ts ->
                     pendingResults[ts] = result
                     tryMatchRaw(ts)
@@ -402,6 +454,7 @@ class DualCameraController(
     }
 
     fun updateManualFocus(enabled: Boolean, diopters: Float) {
+        if (enabled) { userTapAfRect = null; userTapAeRect = null }
         manualFocusEnabled = enabled; manualFocusDiopters = diopters.coerceAtLeast(0f)
         backgroundHandler.post { applyPreviewRequest() }
     }
@@ -417,8 +470,8 @@ class DualCameraController(
     }
 
     fun updateZoomRatio(newZoom: Float): Float {
-        val lens = activeLens ?: return 1.0f
-        val clamped = newZoom.coerceIn(lens.minZoom, lens.maxZoom)
+        if (activeLens == null) return 1.0f
+        val clamped = newZoom.coerceIn(activeMinZoom, activeMaxZoom)
         zoomRatio = clamped
         backgroundHandler.post { applyPreviewRequest() }
         return clamped
@@ -454,26 +507,23 @@ class DualCameraController(
             val uy = if (lens.isFront) normX else if (flip270) normX else 1f - normX
             val sx = (ux * sensorRect.width()).roundToInt().coerceIn(0, sensorRect.width() - 1)
             val sy = (uy * sensorRect.height()).roundToInt().coerceIn(0, sensorRect.height() - 1)
-            val half = (minOf(sensorRect.width(), sensorRect.height()) * 0.08f).roundToInt()
-            val rect = MeteringRectangle(
-                (sx - half).coerceAtLeast(0), (sy - half).coerceAtLeast(0),
-                (half * 2).coerceAtMost(sensorRect.width()), (half * 2).coerceAtMost(sensorRect.height()),
-                MeteringRectangle.METERING_WEIGHT_MAX - 1
-            )
+            val half = (minOf(sensorRect.width(), sensorRect.height()) * 0.08f).roundToInt().coerceAtLeast(16)
+            val rw = (half * 2).coerceAtMost(sensorRect.width())
+            val rh = (half * 2).coerceAtMost(sensorRect.height())
+            val left = (sx - half).coerceIn(0, (sensorRect.width() - rw).coerceAtLeast(0))
+            val top = (sy - half).coerceIn(0, (sensorRect.height() - rh).coerceAtLeast(0))
+            val rect = MeteringRectangle(left, top, rw, rh, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            if (maxAf > 0) userTapAfRect = rect
+            if (maxAe > 0) userTapAeRect = rect
             runCatching {
                 val trigger = buildBasePreviewRequest(device, surf, chars, lens).apply {
                     if (maxAf > 0) {
-                        set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                     }
-                    if (maxAe > 0) set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
                 }
                 session.capture(trigger.build(), null, backgroundHandler)
-                val repeating = buildBasePreviewRequest(device, surf, chars, lens).apply {
-                    if (maxAf > 0) set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
-                    if (maxAe > 0) set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
-                }
+                val repeating = buildBasePreviewRequest(device, surf, chars, lens)
                 session.setRepeatingRequest(repeating.build(), previewCallback, backgroundHandler)
             }
         }
@@ -492,7 +542,7 @@ class DualCameraController(
         builder.set(CaptureRequest.SCALER_CROP_REGION, Rect((active.width() - cw) / 2, (active.height() - ch) / 2, (active.width() + cw) / 2, (active.height() + ch) / 2))
     }
 
-    private fun applyFocus(builder: CaptureRequest.Builder, lens: CameraLensInfo, isVideo: Boolean) {
+    private fun applyFocus(builder: CaptureRequest.Builder, chars: CameraCharacteristics, lens: CameraLensInfo, isVideo: Boolean) {
         if (manualFocusEnabled && lens.supportsManualFocus) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDiopters.coerceIn(0f, lens.minFocusDiopters))
@@ -501,6 +551,31 @@ class DualCameraController(
                 CaptureRequest.CONTROL_AF_MODE,
                 if (isVideo) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             )
+            val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+            val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+            val tapAf = userTapAfRect
+            val tapAe = userTapAeRect
+            if (maxAf > 0) {
+                if (tapAf != null) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tapAf))
+                } else {
+                    // Center-weighted default AF region prevents high-contrast monitors/windows at frame edge from stealing focus!
+                    val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    if (active != null) {
+                        val cw = (active.width() * 0.36f).roundToInt()
+                        val ch = (active.height() * 0.36f).roundToInt()
+                        val cx = (active.width() - cw) / 2
+                        val cy = (active.height() - ch) / 2
+                        builder.set(
+                            CaptureRequest.CONTROL_AF_REGIONS,
+                            arrayOf(MeteringRectangle(cx, cy, cw, ch, MeteringRectangle.METERING_WEIGHT_MAX / 2))
+                        )
+                    }
+                }
+            }
+            if (maxAe > 0 && tapAe != null) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapAe))
+            }
         }
     }
 
@@ -654,7 +729,7 @@ class DualCameraController(
                 set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
             }
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-            applyFocus(this, lens, isVideo = hlg10SessionActive)
+            applyFocus(this, chars, lens, isVideo = hlg10SessionActive)
             applyProExposureAndWb(this, chars, lens, isStill = false)
             applyZoom(this, chars, zoomRatio)
             applyHardwareOptics(this, chars, isRawStill = false)
@@ -708,6 +783,9 @@ class DualCameraController(
 
                 if (usingRawMode) {
                     clearOnDemandBurst()
+                    while (zslRing.isNotEmpty()) runCatching { zslRing.removeFirst().image.close() }
+                    pendingImages.values.forEach { runCatching { it.close() } }
+                    pendingImages.clear(); pendingResults.clear()
                     expectedBurstCount = count
                     activeBurstIsElectronicNd = isElectronicNd
                     val myBurstId = ++activeBurstId
@@ -722,7 +800,7 @@ class DualCameraController(
                 val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(readerSurf)
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    applyFocus(this, lens, isVideo = false)
+                    applyFocus(this, chars, lens, isVideo = false)
                     applyProExposureAndWb(this, chars, lens, isStill = true)
                     applyZoom(this, chars, zoomRatio)
                     applyHardwareOptics(this, chars, isRawStill = usingRawMode)
@@ -773,7 +851,7 @@ class DualCameraController(
                             set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                             set(CaptureRequest.SENSOR_SENSITIVITY, baseIso)
                             applyWhiteBalance(this, chars, lens)
-                            applyFocus(this, lens, isVideo = false)
+                            applyFocus(this, chars, lens, isVideo = false)
                             applyZoom(this, chars, zoomRatio)
                             applyHardwareOptics(this, chars, isRawStill = true)
                             set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
@@ -797,15 +875,24 @@ class DualCameraController(
         }
     }
 
+    private fun evictStalePendingRaw() {
+        while (pendingImages.size > 4) {
+            val oldest = pendingImages.keys.minOrNull() ?: break
+            pendingImages.remove(oldest)?.let { runCatching { it.close() } }
+        }
+        while (pendingResults.size > 12) {
+            val oldest = pendingResults.keys.minOrNull() ?: break
+            pendingResults.remove(oldest)
+        }
+    }
+
     private fun tryMatchRaw(ts: Long) {
+        evictStalePendingRaw()
         val img = pendingImages[ts] ?: return
         val res = pendingResults[ts] ?: return
         val chars = activeChars ?: return
         val lens = activeLens ?: return
         pendingImages.remove(ts); pendingResults.remove(ts)
-
-        if (pendingImages.size > 5) pendingImages.keys.minOrNull()?.let { pendingImages.remove(it)?.let { i -> runCatching { i.close() } } }
-        while (pendingResults.size > 12) { pendingResults.keys.minOrNull()?.let { pendingResults.remove(it) } ?: break }
 
         if (expectedBurstCount > 0) {
             val snap = runCatching { RawFrameSnapshot.copyFromImage(img, res, chars, lens.isFront, zoomRatio, usingMaxRes50Mp) }.getOrNull()

@@ -1,6 +1,6 @@
 [package]
 name = "hncs_core"
-version = "11.2.0"
+version = "13.1.0"
 edition = "2021"
 
 [lib]

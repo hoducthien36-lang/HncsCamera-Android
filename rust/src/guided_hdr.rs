@@ -1,5 +1,7 @@
-//! Edge-Aware Log-Space Self-Guided Filter HDR Tone Mapping (He, Sun, Tang 2013).
-//! Eliminates bright monitor/window halos while lifting severely underexposed RAW shadows cleanly.
+//! Asymmetric Edge-Aware Log-Space Self-Guided Filter HDR Tone Mapping (He, Sun, Tang 2013).
+//! - Highlights above median: smoothly compressed so bright monitors/windows/sky never clip.
+//! - Shadows below median: preserves 84%+ natural shadow slope & anchors deep blacks at `b05`
+//!   so blacks stay rich, deep, and three-dimensional (ZERO milky/foggy haze!).
 
 pub fn box_filter_2d(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     let mut tmp = vec![0.0f32; w * h];
@@ -54,8 +56,6 @@ pub fn guided_filter_2d(p: &[f32], guide: &[f32], w: usize, h: usize, radius: us
     (0..n).map(|i| mean_a[i] * guide[i] + mean_b[i]).collect()
 }
 
-/// Solves Auto-Exposure + Edge-Aware Guided-Filter HDR Gain Map directly into `out_gain_rgba`.
-/// Returns `[global_gain, sigma_anscombe]`.
 pub fn compute_guided_hdr(
     meter_rgba: &[u8],
     w: usize,
@@ -86,7 +86,7 @@ pub fn compute_guided_hdr(
     let p50 = sorted[((n as f32 * 0.50) as usize).min(n - 1)];
     let p99 = sorted[((n as f32 * 0.99) as usize).min(n - 1)];
 
-    let target_mid = (0.19 * 2.0f32.powf(user_ev)).clamp(0.05, 0.55);
+    let target_mid = (0.205 * 2.0f32.powf(user_ev)).clamp(0.055, 0.58);
     let needed = target_mid / p50.max(0.004);
     let max_safe = (2.4 / p99.max(0.25)).max(1.0);
     let global_gain = needed.clamp(0.75, (max_safe * 1.45).min(4.5));
@@ -97,19 +97,34 @@ pub fn compute_guided_hdr(
 
     let mut b_sorted = base_log.clone();
     b_sorted.sort_by(|a, b| a.total_cmp(b));
+    let b05 = b_sorted[((n as f32 * 0.05) as usize).min(n - 1)];
     let b50 = b_sorted[((n as f32 * 0.50) as usize).min(n - 1)];
     let b98 = b_sorted[((n as f32 * 0.98) as usize).min(n - 1)];
 
     let hi_span = (b98 - b50).max(0.5);
-    let comp = (2.15 / hi_span).clamp(0.48, 1.0);
-    let mid_deficit = (target_mid.log2() - b50).clamp(-0.35, 1.85);
-    let max_base_log = 1.85f32.log2();
+    let hi_comp = (2.20 / hi_span).clamp(0.50, 1.0);
+    let mid_deficit = (target_mid.log2() - b50).clamp(-0.30, 1.85);
+    let max_base_log = 1.90f32.log2();
+
+    // Asymmetric shadow protection: preserve crisp black point & shadow contrast!
+    let shadow_comp = if mid_deficit > 0.40 { 0.84f32 } else { 0.96f32 };
+    let shadow_span = (b50 - b05).max(1.0);
 
     for i in 0..n {
-        let mut new_base = (b50 + mid_deficit) + (base_log[i] - b50) * comp;
+        let rel = base_log[i] - b50;
+        let mut new_base = if rel >= 0.0 {
+            (b50 + mid_deficit) + rel * hi_comp
+        } else {
+            let t = ((base_log[i] - b05) / shadow_span).clamp(0.0, 1.0);
+            let smooth_t = t * t * (3.0 - 2.0 * t);
+            // Fade shadow lift gently toward deep blacks so black microphones/shadows stay rich & deep!
+            let eff_deficit = mid_deficit * (0.60 + 0.40 * smooth_t);
+            (b50 + eff_deficit) + rel * shadow_comp
+        };
+
         let over = (new_base - max_base_log).max(0.0);
         new_base -= over * 0.65;
-        let delta_ev = (new_base - base_log[i]).clamp(-3.0, 4.0);
+        let delta_ev = (new_base - base_log[i]).clamp(-3.0, 3.8);
         let packed = (((delta_ev + 3.0) / 7.0).clamp(0.0, 1.0) * 255.0) as u8;
         let o = i * 4;
         out_gain_rgba[o] = packed;
@@ -120,8 +135,8 @@ pub fn compute_guided_hdr(
 
     let base_sigma = (noise_s * 0.25 + noise_o * 2.5).max(1e-8).sqrt();
     let burst_factor = 1.0 / (frame_count.max(1) as f32).sqrt();
-    let lift_boost = 1.0 + (log_gain_ev + mid_deficit).max(0.0) * 0.18;
-    let sigma_anscombe = (base_sigma * burst_factor * lift_boost * 1.15).clamp(0.005, 0.045);
+    let lift_boost = 1.0 + (log_gain_ev + mid_deficit).max(0.0) * 0.16;
+    let sigma_anscombe = (base_sigma * burst_factor * lift_boost).clamp(0.004, 0.038);
 
     [global_gain, sigma_anscombe]
 }
@@ -131,13 +146,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dark_room_with_bright_monitor_hdr_lift() {
+    fn test_dark_room_with_bright_monitor_preserves_black_point() {
         let (w, h) = (96usize, 72usize);
         let mut meter = vec![0u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
-                // Dark room luma=0.012, bright monitor on right luma=0.75
-                let luma: f32 = if x > 68 && y > 15 && y < 55 { 0.75 } else { 0.012 };
+                let luma: f32 = if x > 68 && y > 15 && y < 55 {
+                    0.75
+                } else if x < 20 && y < 20 {
+                    0.0015 // deep black object
+                } else {
+                    0.015 // dark room midtone
+                };
                 let norm = ((luma.log2() + 12.0) / 16.0).clamp(0.0, 1.0);
                 let sc = (norm * 65535.0) as u32;
                 let idx = (y * w + x) * 4;
@@ -149,6 +169,10 @@ mod tests {
         let mut out = vec![0u8; w * h * 4];
         let [gain, sigma] = compute_guided_hdr(&meter, w, h, 0.0, 0.0005, 0.00002, 4, &mut out);
         assert!(gain > 2.5);
-        assert!(sigma >= 0.005 && sigma <= 0.045);
+        assert!(sigma >= 0.004 && sigma <= 0.038);
+        // Deep black corner should receive LESS local lift than midtone room (prevents milky blacks!)
+        let black_delta = out[(5 * w + 5) * 4];
+        let mid_delta = out[(36 * w + 40) * 4];
+        assert!(black_delta <= mid_delta, "Black lift ({black_delta}) should not exceed midtone lift ({mid_delta})");
     }
 }

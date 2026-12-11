@@ -6,12 +6,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.opengl.*
 import android.os.Build
-import com.hncscam.app.ai.Depth3DEngine
-import com.hncscam.app.ai.DepthMap3D
-import com.hncscam.app.ai.NeuralPortraitEngine
-import com.hncscam.app.ai.LiteRtNpuEngine
 import com.hncscam.app.ai.NpuResidualMap
-import com.hncscam.app.ai.OpticalBokehMode
 import com.hncscam.app.camera.RawFrameSnapshot
 import com.hncscam.app.color.ActiveColorProfile
 import com.hncscam.app.color.RawShaderParams
@@ -24,11 +19,8 @@ data class DevelopedPhotoResult(
     val bitmap: Bitmap,
     val alreadyRotatedUpright: Boolean,
     val hasUltraHdrGainmap: Boolean,
-    val appliedNeuralPortrait: Boolean,
-    val npuBackendTag: String? = null,
-    val appliedMixedWb: Boolean = false,
-    val depthMap: DepthMap3D? = null,
-    val mergeEngineTag: String? = null
+    val mergeEngineTag: String? = null,
+    val appliedRadialCa: Boolean = false
 )
 
 class OffscreenGpuDeveloper {
@@ -50,9 +42,7 @@ class OffscreenGpuDeveloper {
     private var meterProgram = 0
     private var gradeProgram = 0
     private var gainMapProgram = 0
-    private var npuBlendProgram = 0
-    private var mixedWbProxyProgram = 0
-    private var depth3dProgram = 0
+    private var caProxyProgram = 0
     private var psEnhanceProgram = 0
     private var jpegProgram = 0
     private var dummy2dTex = 0
@@ -102,9 +92,7 @@ class OffscreenGpuDeveloper {
         meterProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.METER_LUMA_SHADER)
         gradeProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.RAW_GRADE_PASS2_SHADER)
         gainMapProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.ULTRA_HDR_GAINMAP_SHADER)
-        npuBlendProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.NPU_RESIDUAL_BLEND_SHADER)
-        mixedWbProxyProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.MIXED_WB_PROXY_SHADER)
-        depth3dProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.DEPTH3D_BOKEH_RELIGHT_SHADER)
+        caProxyProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.CA_PROXY_SHADER)
         psEnhanceProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.PS_ENHANCE_STUDIO_SHADER)
         jpegProgram = GlKit.buildProgram(GlShaders.FULLSCREEN_VERTEX_SHADER, GlShaders.JPEG_STYLIZE_FRAGMENT_SHADER)
         dummy2dTex = GlKit.createDummy2dTexture()
@@ -131,15 +119,7 @@ class OffscreenGpuDeveloper {
         rawZoom: Float,
         rotateDeg: Int,
         electronicNdMode: Boolean,
-        enableUltraHdr: Boolean,
-        enableNpuDenoise: Boolean,
-        enableMixedWb: Boolean,
-        npuEngine: LiteRtNpuEngine,
-        bokehMode: OpticalBokehMode,
-        portraitEngine: NeuralPortraitEngine,
-        focusNormX: Float,
-        focusNormY: Float,
-        halationStrength: Float = 0f
+        enableUltraHdr: Boolean
     ): DevelopedPhotoResult {
         require(frames.isNotEmpty()) { "空 RAW 帧列表" }
         ensureInitialized()
@@ -360,32 +340,27 @@ class OffscreenGpuDeveloper {
             val hdr = computeGuidedFilterHdr(linearProTex, logPacked, userEv, params, gpuCount, effectivePass2Zoom)
             ownedTex.add(hdr.gainTexId)
 
-            // === NPU MIXED WB (~1ms) + RUST BLIND RADIAL LATERAL CA (~1.2ms) ===
-            val mixedWbTex = if (enableMixedWb) {
-                computeMixedWbTexture(linearProTex, logPacked, hdr.globalGain, effectivePass2Zoom, npuEngine)
-                    .also { if (it != 0) ownedTex.add(it) }
-            } else 0
+            // === RUST BLIND RADIAL LATERAL CA (~1.2ms, affine-tint invariant!) ===
             val radialCa = estimateRadialCaOnGpuProxy(linearProTex, logPacked, hdr.globalGain, effectivePass2Zoom)
+            val didRadialCa = (kotlin.math.abs(radialCa[0]) > 1e-4f || kotlin.math.abs(radialCa[1]) > 1e-4f)
 
-            // === PASS 2: Anscombe Denoise + Guided HDR + Mixed-Illuminant WB + Wronski Zoom SR + Dual-LUT + Hasselblad RGB ===
             val hsvDayTex = profile.hsvLookDay.uploadToCurrentGlContext().also { ownedTex.add(it) }
             val hsvTungTex = if (profile.hsvLookTung === profile.hsvLookDay) hsvDayTex
                 else profile.hsvLookTung.uploadToCurrentGlContext().also { ownedTex.add(it) }
             val curveTex = (profile.dcpToneCurve?.uploadToCurrentGlContext() ?: 0).also { if (it != 0) ownedTex.add(it) }
             val lutTex = (profile.externalRgbLut?.uploadToCurrentGlContext() ?: 0).also { if (it != 0) ownedTex.add(it) }
 
-            var finalSdr = renderToBitmap(outW, outH) {
+            // === PASS 2: Pure-Optical Radial CA + Chroma-Safe Anscombe + Asymmetric Guided HDR + PSF Deconv + HNCS ===
+            val finalSdr = renderToBitmap(outW, outH) {
                 GLES30.glUseProgram(gradeProgram)
                 GLES30.glUniform1i(GLES30.glGetUniformLocation(gradeProgram, "uLogEncodedInput"), if (logPacked) 1 else 0)
                 GLES30.glUniform2f(GLES30.glGetUniformLocation(gradeProgram, "uTexelSize"), 1f / w, 1f / h)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uGlobalGain"), hdr.globalGain)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uDetailBoost"), 1.09f)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uDetailBoost"), 1.16f)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uSigmaAnscombe"), hdr.sigmaAnscombe)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uRawZoom"), effectivePass2Zoom)
                 GLES30.glUniform1i(GLES30.glGetUniformLocation(gradeProgram, "uRotateDeg"), normRot)
-                GLES30.glUniform1i(GLES30.glGetUniformLocation(gradeProgram, "uUseMixedWb"), if (mixedWbTex != 0) 1 else 0)
                 GLES30.glUniform2f(GLES30.glGetUniformLocation(gradeProgram, "uCaRadialRB"), radialCa[0], radialCa[1])
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(gradeProgram, "uHalationStrength"), halationStrength.coerceIn(0f, 1f))
 
                 uploadColorUniforms(gradeProgram, profile, params.illuminantDayWeight, curveTex, lutTex)
 
@@ -395,42 +370,10 @@ class OffscreenGpuDeveloper {
                 GlKit.bindTexture(3, GLES30.GL_TEXTURE_3D, hsvTungTex, gradeProgram, "uHsvLookTungTex")
                 GlKit.bindTexture(4, GLES30.GL_TEXTURE_2D, if (curveTex != 0) curveTex else dummy2dTex, gradeProgram, "uToneCurveTex")
                 GlKit.bindTexture(5, GLES30.GL_TEXTURE_3D, if (lutTex != 0) lutTex else dummy3dTex, gradeProgram, "uCubeLutTex")
-                GlKit.bindTexture(6, GLES30.GL_TEXTURE_2D, if (mixedWbTex != 0) mixedWbTex else dummy2dTex, gradeProgram, "uMixedWbTex")
                 GlKit.drawQuad(quadBuffer)
             }
 
-            // === PASS 2B: Real Snapdragon Hexagon NPU / Adreno GPU Neural Multi-Scale Denoising ===
-            var npuTag: String? = null
-            if (enableNpuDenoise) {
-                val npuRes = npuEngine.computeDenoiseResidual(finalSdr, hdr.sigmaAnscombe)
-                if (npuRes != null) {
-                    val denoised = applyNpuResidualBlend(finalSdr, npuRes, strength = 0.85f)
-                    finalSdr.recycle()
-                    finalSdr = denoised
-                    npuTag = npuRes.backendName
-                }
-            }
-
-            // === PASS 3A: Universal Continuous 3D Depth + Variable-Aperture Bokeh + 3D Relighting ===
-            val depth3d = Depth3DEngine.estimateDepth(finalSdr, portraitEngine, focusNormX, focusNormY)
-            var appliedNeural = depth3d.hasNeuralSubject
-            if (bokehMode != OpticalBokehMode.OFF || depth3d.hasNeuralSubject) {
-                val blurRadius = if (bokehMode != OpticalBokehMode.OFF) 16.5f else 0f
-                val relight = if (depth3d.hasNeuralSubject) 0.25f else 0.0f
-                val refined = renderDepth3dBokehRelight(
-                    uprightPhoto = finalSdr,
-                    depthMap = depth3d,
-                    focusDepth = depth3d.focusDepth,
-                    apertureBlurPx = blurRadius,
-                    bokehMode = bokehMode,
-                    relightStrength = relight,
-                    lightAngleRad = 0.65f
-                )
-                finalSdr.recycle()
-                finalSdr = refined
-            }
-
-            // === PASS 3B: Android 14+ Native Ultra HDR GainMap (lights up iQOO 15 6000-nit M14 OLED!) ===
+            // === PASS 3: Android 14+ Native Ultra HDR GainMap (lights up iQOO 15 6000-nit M14 OLED!) ===
             var hasGainmap = false
             if (enableUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val gainBmp = renderUltraHdrGainMap(
@@ -459,11 +402,8 @@ class OffscreenGpuDeveloper {
                 bitmap = finalSdr,
                 alreadyRotatedUpright = true,
                 hasUltraHdrGainmap = hasGainmap,
-                appliedNeuralPortrait = appliedNeural,
-                npuBackendTag = npuTag,
-                appliedMixedWb = (mixedWbTex != 0),
-                depthMap = depth3d,
-                mergeEngineTag = mergeEngineTag
+                mergeEngineTag = mergeEngineTag,
+                appliedRadialCa = didRadialCa
             )
         } finally {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -493,11 +433,11 @@ class OffscreenGpuDeveloper {
         val bytes = ByteBuffer.allocateDirect(pw * ph * 4).order(ByteOrder.nativeOrder())
         try {
             GLES30.glViewport(0, 0, pw, ph)
-            GLES30.glUseProgram(mixedWbProxyProgram)
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(mixedWbProxyProgram, "uLogEncodedInput"), if (logPacked) 1 else 0)
-            GLES30.glUniform1f(GLES30.glGetUniformLocation(mixedWbProxyProgram, "uGlobalGain"), globalGain)
-            GLES30.glUniform1f(GLES30.glGetUniformLocation(mixedWbProxyProgram, "uRawZoom"), rawZoom.coerceAtLeast(1.0f))
-            GlKit.bindTexture(0, GLES30.GL_TEXTURE_2D, linearProTex, mixedWbProxyProgram, "uLinearProTex")
+            GLES30.glUseProgram(caProxyProgram)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(caProxyProgram, "uLogEncodedInput"), if (logPacked) 1 else 0)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(caProxyProgram, "uGlobalGain"), globalGain)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(caProxyProgram, "uRawZoom"), rawZoom.coerceAtLeast(1.0f))
+            GlKit.bindTexture(0, GLES30.GL_TEXTURE_2D, linearProTex, caProxyProgram, "uLinearProTex")
             GlKit.drawQuad(quadBuffer)
             GLES30.glFinish()
             GLES30.glReadPixels(0, 0, pw, ph, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, bytes)
@@ -564,117 +504,6 @@ class OffscreenGpuDeveloper {
             if (safeSrc !== source) safeSrc.recycle()
         }
     }
-
-    private fun computeMixedWbTexture(
-        linearProTex: Int,
-        logPacked: Boolean,
-        globalGain: Float,
-        rawZoom: Float,
-        engine: LiteRtNpuEngine
-    ): Int {
-        val sz = LiteRtNpuEngine.WB_INPUT_SIZE
-        val proxyTex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, proxyTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, sz, sz, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-
-        val fbos = IntArray(1)
-        GLES30.glGenFramebuffers(1, fbos, 0)
-        val fbo = fbos[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, proxyTex, 0)
-
-        val bytes = ByteBuffer.allocateDirect(sz * sz * 4).order(ByteOrder.nativeOrder())
-        try {
-            GLES30.glViewport(0, 0, sz, sz)
-            GLES30.glUseProgram(mixedWbProxyProgram)
-            GLES30.glUniform1i(GLES30.glGetUniformLocation(mixedWbProxyProgram, "uLogEncodedInput"), if (logPacked) 1 else 0)
-            GLES30.glUniform1f(GLES30.glGetUniformLocation(mixedWbProxyProgram, "uGlobalGain"), globalGain)
-            GLES30.glUniform1f(GLES30.glGetUniformLocation(mixedWbProxyProgram, "uRawZoom"), rawZoom.coerceAtLeast(1.0f))
-            GlKit.bindTexture(0, GLES30.GL_TEXTURE_2D, linearProTex, mixedWbProxyProgram, "uLinearProTex")
-            GlKit.drawQuad(quadBuffer)
-            GLES30.glFinish()
-            GLES30.glReadPixels(0, 0, sz, sz, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, bytes)
-        } finally {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            GLES30.glDeleteFramebuffers(1, fbos, 0)
-            GlKit.deleteTextures(proxyTex)
-        }
-        return engine.inferMixedWbTexture(bytes)
-    }
-
-    /**
-     * Public GPU renderer for Universal 3D Depth Bokeh + 3D Normal Relighting.
-     * Used both inside capture pipeline AND in RefocusStudioActivity for full-res export!
-     */
-    fun renderDepth3dBokehRelight(
-        uprightPhoto: Bitmap,
-        depthMap: DepthMap3D,
-        focusDepth: Float,
-        apertureBlurPx: Float,
-        bokehMode: OpticalBokehMode,
-        relightStrength: Float,
-        lightAngleRad: Float
-    ): Bitmap {
-        ensureInitialized()
-        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-
-        val photoTex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, photoTex)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uprightPhoto, 0)
-
-        depthMap.rgbaBytes.rewind()
-        val depthTex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthTex)
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
-            depthMap.width, depthMap.height, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, depthMap.rgbaBytes
-        )
-
-        return try {
-            renderToBitmap(uprightPhoto.width, uprightPhoto.height) {
-                GLES30.glUseProgram(depth3dProgram)
-                GLES30.glUniform2f(GLES30.glGetUniformLocation(depth3dProgram, "uTexelSize"), 1f / uprightPhoto.width, 1f / uprightPhoto.height)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(depth3dProgram, "uFocusDepth"), focusDepth.coerceIn(0.05f, 0.95f))
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(depth3dProgram, "uApertureBlur"), apertureBlurPx.coerceIn(0f, 32f))
-                GLES30.glUniform1i(GLES30.glGetUniformLocation(depth3dProgram, "uBokehMode"), bokehMode.id)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(depth3dProgram, "uRelightStrength"), relightStrength.coerceIn(0f, 1f))
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(depth3dProgram, "uLightAngleRad"), lightAngleRad)
-                GlKit.bindTexture(0, GLES30.GL_TEXTURE_2D, photoTex, depth3dProgram, "uPhotoTex")
-                GlKit.bindTexture(1, GLES30.GL_TEXTURE_2D, depthTex, depth3dProgram, "uDepthTex")
-                GlKit.drawQuad(quadBuffer)
-            }
-        } finally {
-            GlKit.deleteTextures(photoTex, depthTex)
-        }
-    }
-
-    private fun applyNpuResidualBlend(uprightSdr: Bitmap, res: NpuResidualMap, strength: Float): Bitmap {
-        val photoTex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, photoTex)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uprightSdr, 0)
-
-        val resTex = GlKit.createTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, resTex)
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
-            res.width, res.height, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, res.rgbaBytes
-        )
-        return try {
-            renderToBitmap(uprightSdr.width, uprightSdr.height) {
-                GLES30.glUseProgram(npuBlendProgram)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(npuBlendProgram, "uBlendStrength"), strength)
-                GlKit.bindTexture(0, GLES30.GL_TEXTURE_2D, photoTex, npuBlendProgram, "uPhotoTex")
-                GlKit.bindTexture(1, GLES30.GL_TEXTURE_2D, resTex, npuBlendProgram, "uResidualTex")
-                GlKit.drawQuad(quadBuffer)
-            }
-        } finally {
-            GlKit.deleteTextures(photoTex, resTex)
-        }
-    }
-
 
     private fun renderUltraHdrGainMap(
         linearProTex: Int,
@@ -780,9 +609,7 @@ class OffscreenGpuDeveloper {
     fun stylizeBitmap(
         source: Bitmap,
         profile: ActiveColorProfile,
-        rotateDeg: Int,
-        bokehMode: OpticalBokehMode,
-        portraitEngine: NeuralPortraitEngine
+        rotateDeg: Int
     ): DevelopedPhotoResult {
         ensureInitialized()
         EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
@@ -827,15 +654,7 @@ class OffscreenGpuDeveloper {
             styled = rotated
         }
 
-        val depth3d = Depth3DEngine.estimateDepth(styled, portraitEngine, 0.5f, 0.5f)
-        if (bokehMode != OpticalBokehMode.OFF || depth3d.hasNeuralSubject) {
-            val blurRadius = if (bokehMode != OpticalBokehMode.OFF) 16.5f else 0f
-            val relight = if (depth3d.hasNeuralSubject) 0.25f else 0.0f
-            val refined = renderDepth3dBokehRelight(styled, depth3d, depth3d.focusDepth, blurRadius, bokehMode, relight, 0.65f)
-            styled.recycle()
-            styled = refined
-        }
-        return DevelopedPhotoResult(styled, alreadyRotatedUpright = true, hasUltraHdrGainmap = false, appliedNeuralPortrait = depth3d.hasNeuralSubject, depthMap = depth3d)
+        return DevelopedPhotoResult(styled, alreadyRotatedUpright = true, hasUltraHdrGainmap = false)
     }
 
     private fun uploadColorUniforms(program: Int, profile: ActiveColorProfile, dayWeight: Float, curveTex: Int, lutTex: Int) {
@@ -910,7 +729,7 @@ class OffscreenGpuDeveloper {
 
     fun release() {
         if (!initialized) return
-        EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
         if (burstPrepProgram != 0) GLES30.glDeleteProgram(burstPrepProgram)
         if (hdrFloatPrepProgram != 0) GLES30.glDeleteProgram(hdrFloatPrepProgram)
         if (mfsrToProProgram != 0) GLES30.glDeleteProgram(mfsrToProProgram)
@@ -919,12 +738,11 @@ class OffscreenGpuDeveloper {
         if (meterProgram != 0) GLES30.glDeleteProgram(meterProgram)
         if (gradeProgram != 0) GLES30.glDeleteProgram(gradeProgram)
         if (gainMapProgram != 0) GLES30.glDeleteProgram(gainMapProgram)
-        if (npuBlendProgram != 0) GLES30.glDeleteProgram(npuBlendProgram)
-        if (mixedWbProxyProgram != 0) GLES30.glDeleteProgram(mixedWbProxyProgram)
-        if (depth3dProgram != 0) GLES30.glDeleteProgram(depth3dProgram)
+        if (caProxyProgram != 0) GLES30.glDeleteProgram(caProxyProgram)
         if (psEnhanceProgram != 0) GLES30.glDeleteProgram(psEnhanceProgram)
         if (jpegProgram != 0) GLES30.glDeleteProgram(jpegProgram)
         GlKit.deleteTextures(dummy2dTex, dummy3dTex, dummyU16Tex)
+        EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
         EGL14.eglDestroySurface(eglDisplay, eglSurface)
         EGL14.eglDestroyContext(eglDisplay, eglContext)
         EGL14.eglTerminate(eglDisplay)

@@ -196,6 +196,14 @@ vec3 developProPhotoToDisplay(vec3 proLin, vec2 uv, bool isRaw) {
     }
 
     float luma = dot(displayLin, vec3(0.2126, 0.7152, 0.0722));
+    // Subtle natural vibrance restoration in RAW mode (lifts dull mid-saturation colors without clipping vivid reds!)
+    if (isRaw) {
+        float cMax = max(displayLin.r, max(displayLin.g, displayLin.b));
+        float cMin = min(displayLin.r, min(displayLin.g, displayLin.b));
+        float sat = (cMax > 1e-4) ? ((cMax - cMin) / cMax) : 0.0;
+        float vibGain = 1.0 + 0.14 * (1.0 - sat * 0.65);
+        displayLin = clamp(vec3(luma) + (displayLin - vec3(luma)) * vibGain, 0.0, 1.0);
+    }
     float midGate = smoothstep(0.01, 0.10, luma) * (1.0 - smoothstep(0.82, 0.99, luma));
     displayLin = clamp(displayLin + mix(uShadowTint, uHighlightTint, smoothstep(0.08, 0.65, luma)) * midGate, 0.0, 1.0);
 
@@ -679,10 +687,7 @@ precision highp float;
 
 uniform sampler2D uLinearProTex;
 uniform sampler2D uLocalGainTex;
-uniform sampler2D uMixedWbTex;    // 16x16 ICCV-2025 NPU Mixed-Illuminant local (dLog2R, dLog2B)
-uniform int uUseMixedWb;
 uniform vec2 uCaRadialRB;
-uniform float uHalationStrength; // 0.0..1.0 physical red-emulsion film halation
 uniform int uLogEncodedInput;
 uniform vec2 uTexelSize;
 uniform float uGlobalGain;
@@ -752,8 +757,11 @@ vec3 denoiseAnscombe(vec2 uv, vec3 centerPro) {
         accC += sOpp.yz * wC; wSumC += wC;
     }
 
-    // Keep 75% crisp center luma (never smears fine textures!), clean chroma aggressively
-    vec3 outOpp = vec3(mix(cOpp.x, accL / wSumL, 0.45), accC / wSumC);
+    // Preserve 96% razor-sharp native luminance! Only gently clean luma in extreme deep shadow noise,
+    // while cleaning chroma noise cleanly across the whole frame.
+    float cLumaLin = max(cOpp.x * cOpp.x - 0.002, 0.0);
+    float lumaBlend = mix(0.24, 0.03, smoothstep(0.01, 0.09, cLumaLin));
+    vec3 outOpp = vec3(mix(cOpp.x, accL / wSumL, lumaBlend), accC / wSumC);
     return anscombeOppToPro(outOpp);
 }
 
@@ -784,18 +792,6 @@ void main() {
     float localGain = clamp(exp2(packedEv * 7.0 - 3.0), 0.18, 9.0);
     vec3 pro = cleanPro * localGain;
 
-    // Apply NPU Mixed-Illuminant Partition White Balance (harmonizes warm lamp vs cool monitor/window!)
-    if (uUseMixedWb == 1) {
-        vec2 encWb = texture(uMixedWbTex, sensorUv).rg;
-        vec2 dLog2RB = encWb - vec2(0.5); // [-0.5, +0.5] EV local correction
-        // Protect highly saturated red/blue solid objects so only neutral/skin/wall illuminant casts shift!
-        float pMax = max(pro.r, max(pro.g, pro.b));
-        float pMin = min(pro.r, min(pro.g, pro.b));
-        float sat = (pMax > 1e-5) ? ((pMax - pMin) / pMax) : 0.0;
-        float neutralGate = 1.0 - smoothstep(0.55, 0.90, sat);
-        vec3 wbCorr = vec3(exp2(dLog2RB.x * neutralGate), 1.0, exp2(dLog2RB.y * neutralGate));
-        pro *= wbCorr;
-    }
 
     // Spatially-Varying Regularized Optical PSF Deconvolution (peels away mobile lens center-to-corner PSF blur!)
     float lC = max(dot(pro, vec3(0.288, 0.712, 0.0001)), 1e-5);
@@ -819,21 +815,6 @@ void main() {
     float deconvStrength = clamp((uDetailBoost - 1.0) * 2.2 * cornerBoost, 0.0, 0.55) * coring;
     pro *= mix(1.0, rlRatio, deconvStrength);
 
-    // Physical Film Halation (SpectraFilm-inspired: intense highlights > 0.82 reflect off film base into red emulsion!)
-    if (uHalationStrength > 0.01) {
-        vec3 halAcc = vec3(0.0);
-        const vec2 hOffs[8] = vec2[8](
-            vec2( 4.0,  0.0), vec2(-4.0,  0.0), vec2( 0.0,  4.0), vec2( 0.0, -4.0),
-            vec2( 7.0,  7.0), vec2(-7.0,  7.0), vec2( 7.0, -7.0), vec2(-7.0, -7.0)
-        );
-        for (int i = 0; i < 8; i++) {
-            vec3 sp = fetchPro(clamp(sampleUv + hOffs[i] * uTexelSize, vec2(0.001), vec2(0.999))) * uGlobalGain * localGain;
-            float sl = dot(sp, vec3(0.288, 0.712, 0.0001));
-            float hiExcess = max(sl - 0.82, 0.0);
-            halAcc += vec3(hiExcess) * ((i < 4) ? 0.16 : 0.09);
-        }
-        pro += halAcc * vec3(1.0, 0.22, 0.04) * (uHalationStrength * 0.22);
-    }
 
     fragColor = vec4(developProPhotoToDisplay(pro, vTexCoord, true), 1.0);
 }
@@ -914,54 +895,12 @@ void main() {
 """
 
 
-    // =========================================================================
-    // PASS 3C: Multi-Scale NPU Neural Denoise Residual Blend (Anscombe Space)
-    //          Eradicates mid/low-frequency ISO color blotches & shadow mottle
-    //          while preserving 100% of native full-resolution optical sharpness!
-    // =========================================================================
-    const val NPU_RESIDUAL_BLEND_SHADER = """#version 300 es
-precision highp float;
-
-uniform sampler2D uPhotoTex;      // Full-res upright graded photo
-uniform sampler2D uResidualTex;   // Mid-scale Hexagon NPU FFDNet residual (128 = 0, range [-0.25, +0.25])
-uniform float uBlendStrength;     // 0.0..1.0
-
-in vec2 vTexCoord;
-out vec4 fragColor;
-
-vec3 srgbToLin(vec3 s) {
-    vec3 c = clamp(s, 0.0, 1.0);
-    return mix(c / 12.92, pow(max((c + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(vec3(0.04045), c));
-}
-
-vec3 linToSrgb(vec3 lin) {
-    vec3 c = clamp(lin, 0.0, 1.0);
-    return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
-}
-
-void main() {
-    vec3 srgb = texture(uPhotoTex, vTexCoord).rgb;
-    vec3 lin = srgbToLin(srgb);
-    vec3 ans = sqrt(max(lin, vec3(0.0)));
-
-    // Unpack smooth NPU neural residual [-0.25, +0.25]
-    vec3 res = (texture(uResidualTex, vTexCoord).rgb - 0.5) * 0.50;
-
-    // Shadow-aware weighting: stronger neural cleaning in noisy shadows/midtones, gentle in crisp highlights
-    float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    float shadowGate = mix(1.0, 0.45, smoothstep(0.18, 0.75, luma));
-    vec3 cleanAns = clamp(ans + res * (uBlendStrength * shadowGate), 0.0, 1.0);
-
-    vec3 outSrgb = linToSrgb(cleanAns * cleanAns);
-    fragColor = vec4(clamp(outSrgb, 0.0, 1.0), 1.0);
-}
-"""
 
 
     // =========================================================================
     // SUB-PASS: 64x64 sRGB Proxy for NPU Mixed-Illuminant WB Inference (<0.5ms)
     // =========================================================================
-    const val MIXED_WB_PROXY_SHADER = """#version 300 es
+    const val CA_PROXY_SHADER = """#version 300 es
 precision highp float;
 
 uniform sampler2D uLinearProTex;
@@ -987,131 +926,6 @@ void main() {
 }
 """
 
-    // =========================================================================
-    // PASS 3D: Universal Continuous 3D Depth Variable-Aperture Optical Bokeh +
-    //          3D Surface Normal Studio Relighting + Atmospheric Depth Perspective!
-    //          Used both during capture AND live at 60fps in RefocusStudioActivity!
-    // =========================================================================
-    const val DEPTH3D_BOKEH_RELIGHT_SHADER = """#version 300 es
-precision highp float;
-
-uniform sampler2D uPhotoTex;
-uniform sampler2D uDepthTex;      // Continuous 3D depth [0.0 = near .. 1.0 = far]
-uniform vec2 uTexelSize;
-uniform float uFocusDepth;        // Sharp focal plane depth [0..1]
-uniform float uApertureBlur;      // Max blur radius in pixels (0.0 = f/8 sharp .. 24.0 = f/1.2 creamy!)
-uniform int uBokehMode;           // 0 = Off, 1 = Hasselblad Smooth, 2 = Leica Swirly, 3 = Anamorphic Oval
-uniform float uRelightStrength;   // 0.0..1.0 3D Surface Normal Rembrandt Key/Rim Relighting
-uniform float uLightAngleRad;     // Key light azimuth angle
-
-in vec2 vTexCoord;
-out vec4 fragColor;
-
-float lumaOf(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-
-// Joint-Bilateral depth refinement guided by full-res photo edges (razor-sharp object outlines!)
-float sampleRefinedDepth(vec2 uv, float cLuma) {
-    float sumD = 0.0;
-    float sumW = 0.0;
-    const vec2 offs[9] = vec2[9](
-        vec2( 0.0,  0.0), vec2( 2.0,  0.0), vec2(-2.0,  0.0),
-        vec2( 0.0,  2.0), vec2( 0.0, -2.0), vec2( 1.5,  1.5),
-        vec2(-1.5,  1.5), vec2( 1.5, -1.5), vec2(-1.5, -1.5)
-    );
-    for (int i = 0; i < 9; i++) {
-        vec2 p = clamp(uv + offs[i] * uTexelSize * 2.0, vec2(0.001), vec2(0.999));
-        float d = texture(uDepthTex, p).r;
-        float dl = lumaOf(texture(uPhotoTex, p).rgb) - cLuma;
-        float w = exp(-dl * dl * 26.0);
-        sumD += d * w;
-        sumW += w;
-    }
-    return sumD / max(sumW, 1e-4);
-}
-
-void main() {
-    vec3 center = texture(uPhotoTex, vTexCoord).rgb;
-    float cLuma = lumaOf(center);
-    float depth = sampleRefinedDepth(vTexCoord, cLuma);
-
-    // Physical Circle of Confusion (CoC) with gentle depth-of-field deadzone around focal plane
-    float distFromFocus = abs(depth - uFocusDepth);
-    float coc = smoothstep(0.055, 0.42, distFromFocus);
-    vec3 outRgb = center;
-
-    // 1. Universal 24-Tap Vogel-Spiral Optical Bokeh (supports Near & Far defocus on ANY object!)
-    if (uBokehMode > 0 && uApertureBlur > 0.5 && coc > 0.01) {
-        vec2 centered = vTexCoord - 0.5;
-        float radial = length(centered);
-        float angleToCenter = (radial > 1e-4) ? atan(centered.y, centered.x) : 0.0;
-        float cosA = cos(angleToCenter);
-        float sinA = sin(angleToCenter);
-
-        vec2 pxScale = uTexelSize * (uApertureBlur * coc);
-        vec3 accumColor = vec3(0.0);
-        float accumWeight = 0.0;
-        const float GOLDEN_ANGLE = 2.39996323;
-
-        for (int i = 0; i < 24; i++) {
-            float fi = float(i) + 0.5;
-            float r = sqrt(fi / 24.0);
-            float theta = fi * GOLDEN_ANGLE;
-            vec2 disc = vec2(cos(theta), sin(theta)) * r;
-
-            if (uBokehMode == 2) {
-                // Leica Noctilux cat's-eye tangential swirl
-                float swirl = 1.0 + radial * 1.15;
-                vec2 ellip = vec2(disc.x / swirl, disc.y * swirl);
-                disc = vec2(ellip.x * cosA - ellip.y * sinA, ellip.x * sinA + ellip.y * cosA);
-            } else if (uBokehMode == 3) {
-                // 2:1 Anamorphic Cinema elliptical vertical bokeh orbs!
-                disc = vec2(disc.x * 0.55, disc.y * 1.45);
-            }
-
-            vec2 sUv = clamp(vTexCoord + disc * pxScale, vec2(0.001), vec2(0.999));
-            float sDepth = texture(uDepthTex, sUv).r;
-            // Prevent sharp focused subject from bleeding onto blurred background (and vice-versa)
-            float sCoc = smoothstep(0.04, 0.38, abs(sDepth - uFocusDepth));
-            float occlusionAllow = (sDepth + 0.06 >= depth) ? 1.0 : sCoc;
-
-            vec3 sCol = texture(uPhotoTex, sUv).rgb;
-            vec3 sLin = pow(max(sCol, vec3(1e-5)), vec3(2.2));
-            float orbBoost = 1.0 + pow(max(lumaOf(sLin), 1e-6), 2.5) * 4.5;
-            float apod = (uBokehMode == 1) ? exp(-r * r * 1.15) : (0.76 + 0.24 * r);
-            float w = max(occlusionAllow, 0.02) * orbBoost * apod;
-
-            accumColor += sLin * w;
-            accumWeight += w;
-        }
-
-        if (accumWeight > 0.05) {
-            vec3 bokehSrgb = pow(max(accumColor / accumWeight, vec3(1e-5)), vec3(1.0 / 2.2));
-            outRgb = mix(center, bokehSrgb, smoothstep(0.0, 0.35, coc));
-        }
-    }
-
-    // 2. 3D Surface Normal Studio Relighting + Depth Atmospheric Separation
-    if (uRelightStrength > 0.01) {
-        vec2 stepD = uTexelSize * 5.0;
-        float dzDx = (texture(uDepthTex, clamp(vTexCoord + vec2(stepD.x, 0.0), vec2(0.0), vec2(1.0))).r
-                    - texture(uDepthTex, clamp(vTexCoord - vec2(stepD.x, 0.0), vec2(0.0), vec2(1.0))).r) * 14.0;
-        float dzDy = (texture(uDepthTex, clamp(vTexCoord + vec2(0.0, stepD.y), vec2(0.0), vec2(1.0))).r
-                    - texture(uDepthTex, clamp(vTexCoord - vec2(0.0, stepD.y), vec2(0.0), vec2(1.0))).r) * 14.0;
-        vec3 N = normalize(vec3(-dzDx, -dzDy, 1.0));
-        vec3 keyDir = normalize(vec3(cos(uLightAngleRad), sin(uLightAngleRad) * 0.6 - 0.35, 0.72));
-        float keyLambert = max(dot(N, keyDir), 0.0);
-        // Subject gets warm Rembrandt key sculpt; far background subtly deepens for 3D pop!
-        float fgFactor = 1.0 - smoothstep(0.08, 0.45, depth - uFocusDepth);
-        vec3 outLin = pow(max(outRgb, vec3(1e-5)), vec3(2.2));
-        vec3 keyBoost = vec3(1.06, 1.02, 0.96) * (0.28 * keyLambert * fgFactor);
-        float bgDrop = 1.0 - 0.16 * smoothstep(0.12, 0.55, depth - uFocusDepth);
-        outLin = clamp(outLin * (mix(1.0, bgDrop, uRelightStrength) + keyBoost * uRelightStrength), 0.0, 1.0);
-        outRgb = pow(max(outLin, vec3(1e-5)), vec3(1.0 / 2.2));
-    }
-
-    fragColor = vec4(clamp(outRgb, 0.0, 1.0), 1.0);
-}
-"""
 
 
     // =========================================================================
